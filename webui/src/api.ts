@@ -453,6 +453,7 @@ const CONFIG_MUTATION_PREFIXES = [
   '/providers',
   '/provider-accounts',
   '/config',
+  '/api/config',
   '/live/provider',
   '/live/reasoning_effort',
 ];
@@ -764,7 +765,10 @@ export type SSEEvent =
       applied_at: number;
     }
   | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number }
-  | { type: 'tokens'; prompt: number; completion: number; total: number; cached?: number; cached_estimated?: boolean; reasoning?: number }
+  | { type: 'model_request_started'; request_id: number }
+  | { type: 'model_first_token'; request_id: number; message_id: string; ttft_ms: number }
+  | { type: 'model_perf_update'; request_id: number; message_id: string; ttft_ms: number; tps: number }
+  | { type: 'tokens'; prompt: number; completion: number; total: number; cached?: number; cached_estimated?: boolean; reasoning?: number; request_id?: number; message_id?: string; ttft_ms?: number; output_tps?: number }
   | { type: 'permission_request'; session_id: string; approval_id: string; tool_name: string; reason: string; call_id: string; arguments: unknown }
   | UserInputRequestEvent
   | { type: 'user_input_resolved'; request_id: number }
@@ -779,6 +783,9 @@ export type SSEEvent =
       message_id?: string;
       operation_id?: string;
       explained_by_event_id?: string;
+      /** Full agent-loop wall-clock duration from the authoritative terminal. */
+      elapsed_ms?: number;
+      server_ts?: number;
     }
   | { type: 'stopped'; session_id?: string; operation_id?: string }
   | { type: 'error'; message: string; message_id?: string; operation_id?: string; event_id?: string }
@@ -1932,6 +1939,8 @@ export interface SessionTokenUsage {
   cached: number;
   cached_estimated?: boolean;
   ctx_window?: number;
+  ttft_ms?: number;
+  output_tps?: number;
 }
 
 // NOTE: `/sessions` caps at the 50 most-recent sessions ACROSS ALL projects.
@@ -2503,6 +2512,45 @@ export async function postConfigReload(): Promise<void> {
     headers: authHeaders(),
   });
   if (!resp.ok) throw new Error(`config reload failed: ${resp.status}`);
+}
+
+export type NetworkSecurityMode = 'strict' | 'local' | 'custom';
+
+export interface NetworkPolicyConfig {
+  mode: NetworkSecurityMode;
+  allow_loopback: boolean;
+  allow_private: boolean;
+  allow_link_local: boolean;
+  allow_cgnat: boolean;
+}
+
+export interface NetworkSecurityConfig {
+  web_fetch: NetworkPolicyConfig;
+  upstream_models: NetworkPolicyConfig;
+}
+
+export async function getNetworkSecurity(): Promise<NetworkSecurityConfig> {
+  const resp = await apiFetch('/api/config/security/network', { headers: authHeaders() });
+  if (!resp.ok) {
+    throw new Error(`failed to load network security policy: ${resp.status}`);
+  }
+  return resp.json();
+}
+
+export async function postNetworkSecurity(
+  payload: NetworkSecurityConfig,
+): Promise<NetworkSecurityConfig> {
+  const resp = await apiFetch('/api/config/security/network', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    throw new Error(text || `failed to save network security policy: ${resp.status}`);
+  }
+  invalidateConfigCache();
+  return resp.json();
 }
 
 // --- Projects types ---
@@ -3282,6 +3330,36 @@ export async function deleteAccount(id: string): Promise<void> {
   }
 }
 
+export type CapabilitySource =
+  | 'vendor_list'
+  | 'models_dev'
+  | 'name_inference'
+  | 'unknown';
+
+export interface UpstreamModel {
+  id: string;
+  name?: string;
+  context_window?: number;
+  max_output_tokens?: number;
+  input_modalities?: string[];
+  output_modalities?: string[];
+  reasoning_levels?: string[];
+  reasoning_model?: boolean;
+}
+
+export interface ModelCapabilities {
+  context_window: number | null;
+  max_output_tokens: number | null;
+  supports_vision: boolean | null;
+  reasoning_model: boolean | null;
+  reasoning_levels: string[] | null;
+  context_window_source: CapabilitySource;
+  max_output_tokens_source: CapabilitySource;
+  supports_vision_source: CapabilitySource;
+  reasoning_model_source: CapabilitySource;
+  reasoning_levels_source: CapabilitySource;
+}
+
 /** POST /providers/upstream-models — 拉取 chat-completions/responses/anthropic/gemini 上游模型列表。 */
 export async function fetchUpstreamModels(body: {
   protocol?: string;
@@ -3291,7 +3369,7 @@ export async function fetchUpstreamModels(body: {
   account?: string;
   provider_name?: string;
   skip_tls_verify?: boolean;
-}): Promise<string[]> {
+}): Promise<UpstreamModel[]> {
   const r = await apiFetch('/providers/upstream-models', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -3302,7 +3380,31 @@ export async function fetchUpstreamModels(body: {
     throw new Error((e as any).error || `HTTP ${r.status}`);
   }
   const data = await r.json();
-  return Array.isArray(data?.models) ? data.models.filter((id: unknown) => typeof id === 'string') : [];
+  if (Array.isArray(data?.entries)) return data.entries as UpstreamModel[];
+  return Array.isArray(data?.models)
+    ? (data.models as unknown[]).filter((id): id is string => typeof id === 'string').map((id) => ({ id }))
+    : [];
+}
+
+/** POST /providers/model-capabilities — 纯本地查询选中模型的能力推荐，不发额外网络请求。 */
+export async function fetchModelCapabilities(body: {
+  protocol?: string;
+  base_url?: string;
+  account?: string;
+  provider_name?: string;
+  skip_tls_verify?: boolean;
+  model: string;
+}): Promise<ModelCapabilities> {
+  const r = await apiFetch('/providers/model-capabilities', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    throw new Error((data as any)?.error || `HTTP ${r.status}`);
+  }
+  return data as ModelCapabilities;
 }
 
 export interface UpstreamProbeResult {

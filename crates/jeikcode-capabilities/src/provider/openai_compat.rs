@@ -115,6 +115,10 @@ pub struct OpenAiCompatConfig {
     pub extra_headers: Option<BTreeMap<String, String>>,
     /// 通用自定义请求体顶层合并字段。
     pub extra_body: Option<Value>,
+    /// When `true`, disables automatic HTTP redirects (`Policy::none()`).
+    pub disable_redirects: bool,
+    /// Optional validated DNS pin `(host, addrs)` applied to outbound HTTP clients.
+    pub dns_pin: Option<(String, Vec<std::net::SocketAddr>)>,
 }
 
 /// Canonical native-stack heuristic for whether a model name looks vision-capable.
@@ -181,6 +185,8 @@ impl OpenAiCompatConfig {
             tool_schema_sanitizer: None,
             extra_headers: None,
             extra_body: None,
+            disable_redirects: false,
+            dns_pin: None,
         }
     }
 }
@@ -228,13 +234,17 @@ impl OpenAiCompatProvider {
         let connect_timeout = cfg.connect_timeout;
         let skip_tls_verify = cfg.skip_tls_verify;
         let user_agent = cfg.user_agent.clone();
+        let disable_redirects = cfg.disable_redirects;
+        let dns_pin = cfg.dns_pin.clone();
         let url = super::append_endpoint_path_idempotent(&cfg.base_url, "/chat/completions");
         let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
-        let client = std::sync::Arc::new(SwappableClient::new_shared(
+        let client = std::sync::Arc::new(SwappableClient::new_with_network(
             connect_timeout,
             skip_tls_verify,
             user_agent,
             initial_tls12,
+            disable_redirects,
+            dns_pin,
         )?);
         Ok(Self {
             cfg,
@@ -301,6 +311,29 @@ pub(crate) fn shared_provider_http_client(
     })
 }
 
+pub(crate) fn pinned_provider_http_client(
+    connect_timeout: std::time::Duration,
+    skip_tls_verify: bool,
+    user_agent: Option<String>,
+    force_tls12: bool,
+    disable_redirects: bool,
+    dns_pin: Option<(String, Vec<std::net::SocketAddr>)>,
+) -> Result<reqwest::Client, ProviderError> {
+    let mut spec = crate::http_pool::HttpClientSpec::provider(
+        connect_timeout,
+        skip_tls_verify,
+        user_agent,
+        force_tls12,
+    );
+    spec.follow_redirects = !disable_redirects;
+    spec.dns_pin = dns_pin;
+    crate::http_pool::build_http_client_uncached(&spec).map_err(|message| ProviderError {
+        retryable: false,
+        message,
+        ..Default::default()
+    })
+}
+
 /// An HTTP client held behind a rebuild seam. `get()` hands out the current client
 /// (cheap: `reqwest::Client` is `Arc` inside); `rebuild()` constructs a fresh client
 /// — hence a brand-new, EMPTY connection pool — and atomically swaps it in. This is
@@ -327,12 +360,54 @@ impl SwappableClient {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new_shared(
         connect_timeout: std::time::Duration,
         skip_tls_verify: bool,
         user_agent: Option<String>,
         initial_tls12: bool,
     ) -> Result<Self, ProviderError> {
+        Self::new_with_network(
+            connect_timeout,
+            skip_tls_verify,
+            user_agent,
+            initial_tls12,
+            false,
+            None,
+        )
+    }
+
+    pub(crate) fn new_with_network(
+        connect_timeout: std::time::Duration,
+        skip_tls_verify: bool,
+        user_agent: Option<String>,
+        initial_tls12: bool,
+        disable_redirects: bool,
+        dns_pin: Option<(String, Vec<std::net::SocketAddr>)>,
+    ) -> Result<Self, ProviderError> {
+        if disable_redirects || dns_pin.is_some() {
+            let initial = pinned_provider_http_client(
+                connect_timeout,
+                skip_tls_verify,
+                user_agent.clone(),
+                initial_tls12,
+                disable_redirects,
+                dns_pin.clone(),
+            )?;
+            return Ok(Self {
+                current: std::sync::RwLock::new(initial),
+                build: Box::new(move |tls12: bool, _force_rebuild: bool| {
+                    pinned_provider_http_client(
+                        connect_timeout,
+                        skip_tls_verify,
+                        user_agent.clone(),
+                        tls12,
+                        disable_redirects,
+                        dns_pin.clone(),
+                    )
+                }),
+            });
+        }
         let initial = shared_provider_http_client(
             connect_timeout,
             skip_tls_verify,

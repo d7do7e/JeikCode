@@ -21,10 +21,140 @@ use crate::tool::{MountedTools, ProgressSink, ToolCall, ToolContext, ToolResult}
 use futures::StreamExt;
 use jeikcode_config::i18n;
 use serde_json::{Map, Value};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+const MODEL_PERF_WINDOW: std::time::Duration = std::time::Duration::from_millis(3_000);
+const MODEL_PERF_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+fn estimate_output_tokens_from_counts(cjk_chars: u64, other_chars: u64) -> u64 {
+    let tokens = cjk_chars as f64 + (other_chars as f64 / 4.0);
+    if tokens <= 0.0 {
+        0
+    } else {
+        tokens.ceil() as u64
+    }
+}
+
+fn stream_has_answer_content(ev: &StreamEvent) -> bool {
+    match ev {
+        StreamEvent::TextDelta(text) | StreamEvent::Reasoning(text) => !text.trim().is_empty(),
+        StreamEvent::ReasoningItem {
+            text: Some(text), ..
+        } => !text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn estimate_output_tokens(text: &str) -> u64 {
+    let mut cjk = 0u64;
+    let mut other = 0u64;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        // CJK / 假名 / 韩文 / 全角符号通常接近一字一 Token；
+        // 拉丁文本按约 4 字符一 Token 估算。比统一 chars / 3.5 更贴近中文。
+        if ch as u32 >= 0x2E80 {
+            cjk += 1;
+        } else {
+            other += 1;
+        }
+    }
+    estimate_output_tokens_from_counts(cjk, other)
+}
+
+/// 后端统一的模型输出速度窗口。只统计真实 TextDelta / Reasoning chunk，
+/// 不读取 Provider usage 中的 TPS，也不接受客户端上报。
+#[derive(Default)]
+struct ModelPerfAccumulator {
+    chunks: VecDeque<(tokio::time::Instant, String)>,
+    first_token_at: Option<tokio::time::Instant>,
+    last_emit: Option<tokio::time::Instant>,
+    total_cjk_chars: u64,
+    total_other_chars: u64,
+}
+
+impl ModelPerfAccumulator {
+    fn start_first_token(&mut self, now: tokio::time::Instant) {
+        if self.first_token_at.is_none() {
+            self.first_token_at = Some(now);
+            self.last_emit = Some(now);
+        }
+    }
+
+    fn push(&mut self, text: &str, now: tokio::time::Instant) {
+        if text.is_empty() {
+            return;
+        }
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            if ch as u32 >= 0x2E80 {
+                self.total_cjk_chars = self.total_cjk_chars.saturating_add(1);
+            } else {
+                self.total_other_chars = self.total_other_chars.saturating_add(1);
+            }
+        }
+        self.chunks.push_back((now, text.to_string()));
+        self.trim(now);
+    }
+
+    fn trim(&mut self, now: tokio::time::Instant) {
+        let cutoff = now.checked_sub(MODEL_PERF_WINDOW).unwrap_or(now);
+        while self.chunks.front().is_some_and(|(at, _)| *at < cutoff) {
+            self.chunks.pop_front();
+        }
+    }
+
+    fn should_emit(&mut self, now: tokio::time::Instant) -> bool {
+        let ready = self
+            .last_emit
+            .map(|last| now.duration_since(last) >= MODEL_PERF_EMIT_INTERVAL)
+            .unwrap_or(true);
+        if ready {
+            self.last_emit = Some(now);
+        }
+        ready
+    }
+
+    fn current_tps(&self, now: tokio::time::Instant) -> Option<f32> {
+        let first = self.first_token_at?;
+        let elapsed = now.saturating_duration_since(first);
+        let window = elapsed.min(MODEL_PERF_WINDOW);
+        if window.is_zero() {
+            return None;
+        }
+        let text: String = self.chunks.iter().map(|(_, text)| text.as_str()).collect();
+        let tokens = estimate_output_tokens(&text);
+        (tokens > 0).then(|| tokens as f32 * 1000.0 / window.as_millis() as f32)
+    }
+
+    fn final_tps(&self, completion_tokens: u32, generation_ms: u64) -> Option<f32> {
+        // 与 magpie 的 DecodeWindow 同口径：不足 100ms 或超过 10,000 tok/s
+        // 视为整段突发/计时噪声，不覆盖前端已有的实时值。
+        if generation_ms < 100 {
+            return None;
+        }
+        let tokens = if completion_tokens > 0 {
+            u64::from(completion_tokens)
+        } else {
+            estimate_output_tokens_from_counts(self.total_cjk_chars, self.total_other_chars)
+        };
+        if tokens == 0 {
+            return None;
+        }
+        let tps = tokens as f64 * 1000.0 / generation_ms as f64;
+        if tps > 10_000.0 {
+            return None;
+        }
+        Some(tps as f32)
+    }
+}
 
 /// Default kernel cap on a single tool result's `content` byte length.
 ///
@@ -2732,6 +2862,38 @@ impl RunningAgent {
         }
     }
 
+    /// 异常收尾时复用本轮已产生的 usage / TTFT / elapsed，随 partial assistant
+    /// 一起落盘。正常路径仍由完整 `MessageMeta` 持久化，绝不按 Token 或计时器刷盘。
+    fn partial_message_meta(
+        &self,
+        started_at: u64,
+        usage: TokenUsage,
+        ttft_ms: Option<u64>,
+        reasoning_elapsed_ms: u64,
+        turn_ctx: &TurnCtx,
+        request_id: u64,
+        model_perf: &ModelPerfAccumulator,
+    ) -> MessageMeta {
+        let elapsed_ms = self.clock.now_millis().saturating_sub(started_at);
+        let output_tps = model_perf.final_tps(
+            usage.completion,
+            elapsed_ms.saturating_sub(ttft_ms.unwrap_or(0)),
+        );
+        MessageMeta {
+            tokens: usage,
+            elapsed_ms,
+            reasoning_elapsed_ms,
+            round: turn_ctx.round,
+            turn_id: turn_ctx.turn_id,
+            request_id,
+            session_id: self.session_id.as_deref().map(str::to_string),
+            ttft_ms,
+            output_tps,
+            finish_reason: "incomplete".into(),
+            ..Default::default()
+        }
+    }
+
     /// Persist only the replay-safe, fully assembled portion of a failed stream.
     /// `ToolCallDelta` is display-only and never enters `pending_calls`; complete calls
     /// are retained but paired with synthetic error results so resume cannot execute
@@ -2744,6 +2906,7 @@ impl RunningAgent {
         pending_calls: &[ToolCall],
         suppress_internal_stream: bool,
         message_id: Option<&str>,
+        meta: Option<MessageMeta>,
     ) {
         let partial_reasoning = strip_reasoning_filler(reasoning);
         if assistant_text.is_empty() && partial_reasoning.is_empty() && pending_calls.is_empty() {
@@ -2760,6 +2923,7 @@ impl RunningAgent {
         // Reuse the round's stable identity so the persisted partial matches the
         // live `AssistantMessage` id (no duplicate on cancel + refresh).
         partial.id = message_id.map(str::to_string);
+        partial.meta = meta;
         if suppress_internal_stream {
             partial.internal_origin = Some("verify_cadence".to_string());
             partial.text.clear();
@@ -2831,6 +2995,7 @@ impl RunningAgent {
         pending_calls: &[ToolCall],
         suppress_internal_stream: bool,
         message_id: Option<&str>,
+        meta: Option<MessageMeta>,
         diagnostic: Option<&str>,
     ) {
         Self::persist_partial_assistant(
@@ -2841,6 +3006,7 @@ impl RunningAgent {
             pending_calls,
             suppress_internal_stream,
             message_id,
+            meta,
         );
         if let Some(text) = diagnostic {
             Self::persist_turn_diagnostic(convo, text);
@@ -3413,6 +3579,7 @@ impl RunningAgent {
                 .on_request(&messages, &defs, &request_options, &turn_ctx)
                 .await;
             let open_started_at = self.clock.now_millis();
+            self.rt.emit(AgentEvent::ModelRequestStarted { request_id });
             // A failed OPEN cleanly fails the turn — no bogus assistant message,
             // no empty-success illusion. The session-level `chat_options` (the
             // neutral SLOT) ride along as a sideband request param — NOT part of
@@ -3804,6 +3971,7 @@ impl RunningAgent {
             let mut reasoning_started_at: Option<u64> = None;
             let mut reasoning_elapsed_ms: u64 = 0;
             let mut ttft_ms: Option<u64> = None;
+            let mut model_perf = ModelPerfAccumulator::default();
             // ACCUMULATE the model's reasoning/thinking across the stream alongside
             // the visible text. It is STORED on the assistant Message (the live
             // `AgentEvent::Reasoning` channel below is kept too) so a provider
@@ -3872,6 +4040,15 @@ impl RunningAgent {
                                 &pending_calls,
                                 suppress_internal_stream,
                                 Some(&assistant_message_id),
+                                Some(self.partial_message_meta(
+                                    start,
+                                    usage,
+                                    ttft_ms,
+                                    reasoning_elapsed_ms,
+                                    &turn_ctx,
+                                    request_id,
+                                    &model_perf,
+                                )),
                             );
                         }
                         self.finish_cancelled(convo, rollback_len, &turn_ctx).await;
@@ -3900,6 +4077,15 @@ impl RunningAgent {
                                     &pending_calls,
                                     suppress_internal_stream,
                                     Some(&assistant_message_id),
+                                    Some(self.partial_message_meta(
+                                        start,
+                                        usage,
+                                        ttft_ms,
+                                        reasoning_elapsed_ms,
+                                        &turn_ctx,
+                                        request_id,
+                                        &model_perf,
+                                    )),
                                 );
                                 self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
                             }
@@ -4077,6 +4263,15 @@ impl RunningAgent {
                                 &pending_calls,
                                 suppress_internal_stream,
                                 Some(&assistant_message_id),
+                                Some(self.partial_message_meta(
+                                    start,
+                                    usage,
+                                    ttft_ms,
+                                    reasoning_elapsed_ms,
+                                    &turn_ctx,
+                                    request_id,
+                                    &model_perf,
+                                )),
                             );
                             self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
                             self.emit_retry_notice(
@@ -4115,6 +4310,15 @@ impl RunningAgent {
                             &pending_calls,
                             suppress_internal_stream,
                             Some(&assistant_message_id),
+                            Some(self.partial_message_meta(
+                                start,
+                                usage,
+                                ttft_ms,
+                                reasoning_elapsed_ms,
+                                &turn_ctx,
+                                request_id,
+                                &model_perf,
+                            )),
                             None,
                         );
                         self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
@@ -4153,17 +4357,40 @@ impl RunningAgent {
                         None => break,
                     },
                 };
-                if ev.is_thinking() {
-                    if ttft_ms.is_none() {
-                        ttft_ms = Some(self.clock.now_millis().saturating_sub(open_started_at));
+                if stream_has_answer_content(&ev) && ttft_ms.is_none() {
+                    let measured = self.clock.now_millis().saturating_sub(open_started_at);
+                    ttft_ms = Some(measured);
+                    model_perf.start_first_token(tokio::time::Instant::now());
+                    self.rt.emit(AgentEvent::ModelFirstToken {
+                        request_id,
+                        message_id: assistant_message_id.clone(),
+                        ttft_ms: measured,
+                    });
+                }
+                match &ev {
+                    StreamEvent::TextDelta(text) | StreamEvent::Reasoning(text) => {
+                        let now = tokio::time::Instant::now();
+                        model_perf.push(text, now);
+                        if model_perf.should_emit(now) {
+                            if let (Some(ttft_ms), Some(tps)) =
+                                (ttft_ms, model_perf.current_tps(now))
+                            {
+                                self.rt.emit(AgentEvent::ModelPerfUpdate {
+                                    request_id,
+                                    message_id: assistant_message_id.clone(),
+                                    ttft_ms,
+                                    tps,
+                                });
+                            }
+                        }
                     }
+                    _ => {}
+                }
+                if ev.is_thinking() {
                     saw_stream_content = true;
                     phase = crate::timeouts::StreamPhase::Thinking;
                     last_content = tokio::time::Instant::now();
                 } else if ev.is_visible_output() {
-                    if ttft_ms.is_none() {
-                        ttft_ms = Some(self.clock.now_millis().saturating_sub(open_started_at));
-                    }
                     saw_stream_content = true;
                     saw_text_or_tool = true;
                     phase = crate::timeouts::StreamPhase::Streaming;
@@ -4412,6 +4639,15 @@ impl RunningAgent {
                                 &pending_calls,
                                 suppress_internal_stream,
                                 Some(&assistant_message_id),
+                                Some(self.partial_message_meta(
+                                    start,
+                                    usage,
+                                    ttft_ms,
+                                    reasoning_elapsed_ms,
+                                    &turn_ctx,
+                                    request_id,
+                                    &model_perf,
+                                )),
                             );
                             self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
                             let (reset_at_display, reset_label, secs_until_reset) = match decision {
@@ -4579,6 +4815,15 @@ impl RunningAgent {
                                     &pending_calls,
                                     suppress_internal_stream,
                                     Some(&assistant_message_id),
+                                    Some(self.partial_message_meta(
+                                        start,
+                                        usage,
+                                        ttft_ms,
+                                        reasoning_elapsed_ms,
+                                        &turn_ctx,
+                                        request_id,
+                                        &model_perf,
+                                    )),
                                 );
                                 self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
                             }
@@ -4721,6 +4966,15 @@ impl RunningAgent {
                                         &pending_calls,
                                         suppress_internal_stream,
                                         Some(&assistant_message_id),
+                                        Some(self.partial_message_meta(
+                                            start,
+                                            usage,
+                                            ttft_ms,
+                                            reasoning_elapsed_ms,
+                                            &turn_ctx,
+                                            request_id,
+                                            &model_perf,
+                                        )),
                                     );
                                     self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
                                 }
@@ -4759,6 +5013,15 @@ impl RunningAgent {
                             &pending_calls,
                             suppress_internal_stream,
                             Some(&assistant_message_id),
+                            Some(self.partial_message_meta(
+                                start,
+                                usage,
+                                ttft_ms,
+                                reasoning_elapsed_ms,
+                                &turn_ctx,
+                                request_id,
+                                &model_perf,
+                            )),
                             None,
                         );
                         if saw_stream_content {
@@ -5044,7 +5307,7 @@ impl RunningAgent {
                 "stop"
             }
             .to_string();
-            let meta = MessageMeta {
+            let mut meta = MessageMeta {
                 tokens: usage,
                 elapsed_ms: self.clock.now_millis().saturating_sub(start),
                 reasoning_elapsed_ms,
@@ -5059,8 +5322,13 @@ impl RunningAgent {
                 session_id: self.session_id.as_deref().map(str::to_string),
                 finish_reason,
                 ttft_ms,
+                output_tps: None,
                 anchor_stale: false,
             };
+            meta.output_tps = model_perf.final_tps(
+                meta.tokens.completion,
+                meta.elapsed_ms.saturating_sub(ttft_ms.unwrap_or(0)),
+            );
             let current_internal_continuation = active_internal_continuation.take();
             let mut assistant_msg =
                 Message::assistant(assistant_text.clone(), pending_calls.clone());
@@ -7485,6 +7753,20 @@ mod partial_stream_persistence_tests {
     use crate::message::Role;
 
     #[test]
+    fn model_perf_accumulator_computes_backend_owned_tps() {
+        let start = tokio::time::Instant::now();
+        let mut perf = ModelPerfAccumulator::default();
+        perf.start_first_token(start);
+        perf.push("12345678", start);
+        let later = start + std::time::Duration::from_millis(250);
+        perf.push("abcdefgh", later);
+
+        assert!(perf.should_emit(later));
+        assert!(perf.current_tps(later).is_some());
+        assert!(perf.final_tps(20, 1_000).is_some());
+    }
+
+    #[test]
     fn partial_response_keeps_content_and_never_executes_dangling_tool_call() {
         let mut convo = Conversation::new();
         convo.push(Message::user("work"));
@@ -7501,6 +7783,7 @@ mod partial_stream_persistence_tests {
             &[],
             &[call.clone(), call],
             false,
+            None,
             None,
         );
 
@@ -7524,7 +7807,7 @@ mod partial_stream_persistence_tests {
     #[test]
     fn display_only_incomplete_tool_delta_cannot_create_persisted_tool_call() {
         let mut convo = Conversation::new();
-        RunningAgent::persist_partial_assistant(&mut convo, "", "", &[], &[], false, None);
+        RunningAgent::persist_partial_assistant(&mut convo, "", "", &[], &[], false, None, None);
         assert!(convo.messages.is_empty());
     }
 
@@ -7553,6 +7836,7 @@ mod partial_stream_persistence_tests {
             &[],
             &[],
             false,
+            None,
             None,
             Some("upstream 503"),
         );

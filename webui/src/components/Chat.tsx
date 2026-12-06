@@ -162,6 +162,8 @@ import {
 import { createPortal, memo } from 'preact/compat';
 import { Markdown } from './Markdown';
 import { ModelSelector } from './ModelSelector';
+import { ModelPerfBadge } from './ModelPerfBadge';
+import { modelPerfStore } from '../lib/modelPerfStore';
 import { ModeSelector } from './ModeSelector';
 import { getPageZoom } from '../lib/pageZoom';
 import {
@@ -769,6 +771,28 @@ export function Chat({
       messageCacheRef.current.set(targetId, stamped);
     }
     setMessages({ type: 'replace', rows: stamped });
+  }
+  function stampAuthoritativeTurnElapsed(
+    sid: string | null | undefined,
+    elapsedMs: number | undefined,
+    finishedAt?: number,
+  ) {
+    if (!sid || elapsedMs == null || !Number.isFinite(elapsedMs) || elapsedMs < 0) return;
+    const stamp = (rows: Message[]) =>
+      stampLastAssistantElapsed(rows, elapsedMs, finishedAt, { overwrite: true });
+    const cached = messageCacheRef.current.get(sid);
+    if (cached) {
+      const next = stamp(cached);
+      if (next !== cached) messageCacheRef.current.set(sid, next);
+    }
+    if (activeIdRef.current === sid) {
+      const prev = messagesRef.current;
+      const next = stamp(prev);
+      if (next !== prev) {
+        messagesRef.current = next;
+        setMessages({ type: 'replace', rows: next });
+      }
+    }
   }
   function setBusyAndClock(next: boolean, explicitStartTs?: number, opts?: { stamp?: boolean }) {
     if (next) {
@@ -1597,6 +1621,10 @@ export function Chat({
       const windowLimit = serverUsage.ctx_window ?? null;
       if (!isStackedTurnBillingUsage(serverUsage, windowLimit)) {
         applyServerTokenUsage(serverUsage);
+        if (!running) modelPerfStore.hydrate(sid, {
+          ttftMs: serverUsage.ttft_ms ?? null,
+          tps: serverUsage.output_tps ?? null,
+        });
         saveTokenSnapshot(sid, true);
         return;
       }
@@ -9523,6 +9551,9 @@ export function Chat({
           next = placeArchivedTodos(next, settled.archive, liveDoc?.revision ?? null);
           writeLiveTodo(targetSid, settled.next);
         }
+        if (event.type === 'done' && event.elapsed_ms != null) {
+          next = stampLastAssistantElapsed(next, event.elapsed_ms, event.server_ts, { overwrite: true });
+        }
         messageCacheRef.current.set(targetSid, next);
         const ph = projectHashBySessionRef.current.get(targetSid) || viewedProjectHashRef.current || activeSession?.project_hash || '';
         if (ph) {
@@ -9698,6 +9729,16 @@ export function Chat({
       insertBeforeMessageId?: string;
     },
   ) {
+    const eventSessionId =
+      opts?.targetSid ??
+      ('session_id' in event ? event.session_id : undefined) ??
+      activeIdRef.current ??
+      sessionId;
+    modelPerfStore.handleEvent(eventSessionId, event, {
+      replay:
+        opts?.requireReplayDedup === true ||
+        (event as { replay?: boolean }).replay === true,
+    });
     if (opts?.targetSid && activeIdRef.current !== opts.targetSid) {
       applyEventToSessionCache(
         opts.targetSid,
@@ -10292,6 +10333,9 @@ export function Chat({
           doneSid,
           Date.now(),
         );
+        if (!isProgrammaticDone) {
+          stampAuthoritativeTurnElapsed(doneSid, event.elapsed_ms, event.server_ts);
+        }
 
         // 标记这是本 Chat 自己产生的会话 id，避免下面的 useEffect 误把当前对话清空，
         // 并标记其历史「已就位」（就是当前画布），防止 project_hash 回填后重新加载覆盖。
@@ -14379,9 +14423,14 @@ export function Chat({
         </div>
 
         <div class="input-footer-actions">
-          {tokens && (
-            <div class="composer-meta-group">
-              {(() => {
+          <div class="composer-meta-group">
+            {(activeIdRef.current ?? sessionId) && (
+              <span class="composer-model-perf">
+                <ModelPerfBadge sessionId={activeIdRef.current ?? sessionId} />
+              </span>
+            )}
+            {tokens && (
+              (() => {
                 const prompt = tokens.prompt ?? 0;
                 const completion = tokens.completion ?? 0;
                 const cached = tokens.cached ?? 0;
@@ -14577,9 +14626,9 @@ export function Chat({
                     )}
                   </div>
                 );
-              })()}
-            </div>
-          )}
+              })()
+            )}
+          </div>
 
           <ModeSelector
             value={modeState.displayMode}
@@ -14690,13 +14739,14 @@ export function Chat({
             }}
             collapsed={rightPanelCollapsed}
             onCollapse={() => setRightPanelCollapsed(true)}
+            modelPerfSessionId={activeIdRef.current ?? sessionId}
             counts={{
               questions: turnNavItems.length,
               git: gitChangedCount,
               terminal: terminalCount,
               preview: previewCount,
             }}
-            onResizeStart={handleResizerPointerDown}
+                        onResizeStart={handleResizerPointerDown}
             turnNav={{
               items: turnNavItems,
               filtered: filteredTurnNavItems,
@@ -15259,13 +15309,14 @@ export function Chat({
         }}
         collapsed={rightPanelCollapsed}
         onCollapse={() => setRightPanelCollapsed(true)}
+            modelPerfSessionId={activeIdRef.current ?? sessionId}
         counts={{
           questions: turnNavItems.length,
           git: gitChangedCount,
           terminal: terminalCount,
           preview: previewCount,
         }}
-        onResizeStart={handleResizerPointerDown}
+                onResizeStart={handleResizerPointerDown}
         turnNav={{
           items: turnNavItems,
           filtered: filteredTurnNavItems,

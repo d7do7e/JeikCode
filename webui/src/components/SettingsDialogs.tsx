@@ -19,7 +19,10 @@ import {
   setDefaultProvider,
   deleteProvider,
   fetchUpstreamModels,
+  fetchModelCapabilities,
   probeUpstreamModel,
+  ModelCapabilities,
+  UpstreamModel,
 } from '../api';
 import { useSettings, Theme } from '../settings';
 import { languageOptions, Lang } from '../i18n';
@@ -1107,16 +1110,26 @@ function ProviderFormDialog({
     editing?.thinking_budget ?? '',
   );
   const [reasoningHistory, setReasoningHistory] = useState(
-    editing?.reasoning_history === 'exclude' ? 'exclude' : 'include',
+    editing?.reasoning_history ?? 'exclude',
   );
   const [setDefault, setSetDefault] = useState(editing?.is_default ?? false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const ctrlSaveActionRef = useRef<() => void>(() => {});
 
-  const [candidates, setCandidates] = useState<string[]>([]);
+  const [candidates, setCandidates] = useState<UpstreamModel[]>([]);
   const [fetching, setFetching] = useState(false);
   const [fetchStatus, setFetchStatus] = useState<string | null>(null);
+  const [capabilities, setCapabilities] = useState<ModelCapabilities | null>(null);
+  const capabilityMemoRef = useRef(new Map<string, ModelCapabilities>());
+  const capabilityRequestRef = useRef(0);
+  const touchedRef = useRef({
+    contextWindow: false,
+    maxTokens: false,
+    supportsVision: false,
+    reasoningModel: false,
+    reasoningHistory: false,
+  });
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   // 探活：用当前账号 key/url 按协议发一次极小「Hi」，展示 OK+延迟 / Failed。
   const [probing, setProbing] = useState(false);
@@ -1140,7 +1153,7 @@ function ProviderFormDialog({
   const filtered = useMemo(() => {
     const q = model.trim().toLowerCase();
     if (!q) return candidates;
-    return candidates.filter((id) => id.toLowerCase().includes(q));
+    return candidates.filter((entry) => entry.id.toLowerCase().includes(q));
   }, [candidates, model]);
 
   useEffect(() => {
@@ -1158,6 +1171,69 @@ function ProviderFormDialog({
     return () => document.removeEventListener('mousedown', onDown);
   }, [modelMenuOpen]);
 
+  const applyCapabilities = (next: ModelCapabilities, force = false) => {
+    if (force || !touchedRef.current.contextWindow) {
+      if (next.context_window !== null) setContextWindow(next.context_window);
+    }
+    if (force || !touchedRef.current.maxTokens) {
+      if (next.max_output_tokens !== null) setMaxTokens(next.max_output_tokens);
+    }
+    if (force || !touchedRef.current.supportsVision) {
+      if (next.supports_vision !== null) setSupportsVision(next.supports_vision);
+    }
+    if (force || !touchedRef.current.reasoningModel) {
+      if (next.reasoning_model !== null) setReasoningModel(next.reasoning_model);
+    }
+  };
+
+  const queryCapabilities = async (
+    modelId: string,
+    options: { accountId?: string; force?: boolean } = {},
+  ): Promise<ModelCapabilities | null> => {
+    const id = modelId.trim();
+    const accountId = options.accountId ?? selectedAccount?.id;
+    if (!id || !accountId) return null;
+    const account = accounts.find((entry) => entry.id === accountId);
+    const key = `${accountId}\n${account?.type ?? ''}\n${id}`;
+    const requestId = ++capabilityRequestRef.current;
+    if (!options.force) {
+      const cached = capabilityMemoRef.current.get(key);
+      if (cached) {
+        setCapabilities(cached);
+        if (!isEdit) applyCapabilities(cached);
+        return cached;
+      }
+    }
+    try {
+      const next = await fetchModelCapabilities({
+        account: accountId,
+        provider_name: isEdit ? name : undefined,
+        skip_tls_verify: account?.skip_tls_verify,
+        model: id,
+      });
+      if (requestId !== capabilityRequestRef.current) return null;
+      capabilityMemoRef.current.set(key, next);
+      setCapabilities(next);
+      if (!isEdit) applyCapabilities(next);
+      return next;
+    } catch {
+      if (requestId === capabilityRequestRef.current) setCapabilities(null);
+      return null;
+    }
+  };
+
+  const adoptRecommendations = () => {
+    if (!capabilities) return;
+    applyCapabilities(capabilities, true);
+    touchedRef.current = {
+      contextWindow: capabilities.context_window !== null,
+      maxTokens: capabilities.max_output_tokens !== null,
+      supportsVision: capabilities.supports_vision !== null,
+      reasoningModel: capabilities.reasoning_model !== null,
+      reasoningHistory: false,
+    };
+  };
+
   const refreshUpstream = async () => {
     if (!selectedAccount) {
       setFetchStatus(t('settings.needAccountFirst'));
@@ -1173,13 +1249,20 @@ function ProviderFormDialog({
         skip_tls_verify: selectedAccount.skip_tls_verify,
       });
       setCandidates(models);
+      capabilityMemoRef.current.clear();
+      setCapabilities(null);
       setFetchStatus(
         models.length
           ? t('settings.upstreamLoaded', { n: models.length })
           : t('settings.upstreamEmpty'),
       );
+      if (model.trim()) {
+        void queryCapabilities(model, { accountId: selectedAccount.id, force: true });
+      }
     } catch (e: unknown) {
       setCandidates([]);
+      capabilityMemoRef.current.clear();
+      setCapabilities(null);
       setFetchStatus(
         `${t('settings.upstreamFailed')}: ${e instanceof Error ? e.message : String(e)}`,
       );
@@ -1221,6 +1304,7 @@ function ProviderFormDialog({
       setNameInput(id);
     }
     setModelMenuOpen(false);
+    void queryCapabilities(id);
   };
 
   const handleSave = async () => {
@@ -1235,13 +1319,26 @@ function ProviderFormDialog({
     }
     setSaving(true);
     setError(null);
+    const recommended = await queryCapabilities(model, { accountId: selectedAccount.id });
+    const finalSupportsVision =
+      !isEdit && !touchedRef.current.supportsVision && recommended?.supports_vision != null
+        ? (recommended?.supports_vision ?? supportsVision)
+        : supportsVision;
+    const finalReasoningModel =
+      !isEdit && !touchedRef.current.reasoningModel && recommended?.reasoning_model != null
+        ? (recommended?.reasoning_model ?? reasoningModel)
+        : reasoningModel;
     const isOff = reasoningEffort === 'off';
     const advanced = {
-      supports_vision: supportsVision,
-      reasoning_model: reasoningModel,
-      reasoning_effort: reasoningModel && reasoningEffort ? reasoningEffort : null,
-      reasoning_history: reasoningModel ? reasoningHistory : null,
-      thinking_enabled: reasoningModel ? !isOff : (isEdit ? null : undefined),
+      supports_vision: finalSupportsVision,
+      reasoning_model: finalReasoningModel,
+      reasoning_effort: finalReasoningModel && reasoningEffort ? reasoningEffort : null,
+      reasoning_history: finalReasoningModel
+        ? (isEdit && !touchedRef.current.reasoningHistory && !editing?.reasoning_history
+            ? null
+            : reasoningHistory)
+        : null,
+      thinking_enabled: finalReasoningModel ? !isOff : (isEdit ? null : undefined),
       // Only write an explicit disabled marker. "enabled" is protocol-specific
       // (Claude legacy budget, Kimi K2, ...), so the adapters decide the mode
       // from the model generation instead of this dialog forcing one.
@@ -1249,12 +1346,24 @@ function ProviderFormDialog({
       thinking_type: isOff ? 'disabled' : (isEdit ? null : undefined),
       thinking_budget: isOff
         ? 0
-        : (reasoningModel && budgetEnabled && thinkingBudget !== ''
+        : (finalReasoningModel && budgetEnabled && thinkingBudget !== ''
             ? Math.max(1024, Number(thinkingBudget))
             : null),
     };
-    const cwVal = contextWindow !== '' && Number(contextWindow) > 0 ? Number(contextWindow) : 262144;
-    const maxTokensVal = maxTokens !== '' && Number(maxTokens) > 0 ? Number(maxTokens) : null;
+    const resolvedContextWindow =
+      !isEdit && !touchedRef.current.contextWindow && recommended?.context_window != null
+        ? recommended.context_window
+        : contextWindow;
+    const resolvedMaxTokens =
+      !isEdit && !touchedRef.current.maxTokens && recommended?.max_output_tokens != null
+        ? recommended.max_output_tokens
+        : maxTokens;
+    const cwVal = resolvedContextWindow !== '' && Number(resolvedContextWindow) > 0
+      ? Number(resolvedContextWindow)
+      : 262144;
+    const maxTokensVal = resolvedMaxTokens !== '' && Number(resolvedMaxTokens) > 0
+      ? Number(resolvedMaxTokens)
+      : null;
     const accountType = normalizeProviderType(selectedAccount.type);
     try {
       if (isEdit) {
@@ -1331,8 +1440,13 @@ function ProviderFormDialog({
                 onChange={(v) => {
                   setAccount(v);
                   setCandidates([]);
+                  capabilityMemoRef.current.clear();
+                  setCapabilities(null);
                   setFetchStatus(null);
                   setProbeResult(null);
+                  if (model.trim()) {
+                    void queryCapabilities(model, { accountId: v, force: true });
+                  }
                 }}
               />
               <span class="field-hint">{t('settings.inheritAccountCreds')}</span>
@@ -1364,6 +1478,11 @@ function ProviderFormDialog({
                 setModel((e.target as HTMLInputElement).value);
                 setModelMenuOpen(true);
                 setProbeResult(null);
+                capabilityRequestRef.current += 1;
+                setCapabilities(null);
+              }}
+              onBlur={() => {
+                if (model.trim()) void queryCapabilities(model);
               }}
               onKeyDown={(e) => {
                 if (!modelMenuOpen || filtered.length === 0) return;
@@ -1375,7 +1494,7 @@ function ProviderFormDialog({
                   setHighlight((h) => Math.max(h - 1, 0));
                 } else if (e.key === 'Enter' && filtered[highlight]) {
                   e.preventDefault();
-                  pickModel(filtered[highlight]!);
+                  pickModel(filtered[highlight]!.id);
                 } else if (e.key === 'Escape') {
                   setModelMenuOpen(false);
                 }
@@ -1411,18 +1530,18 @@ function ProviderFormDialog({
           {fetchStatus && <span class="field-hint">{fetchStatus}</span>}
           {modelMenuOpen && filtered.length > 0 && (
             <div class="model-id-menu" role="listbox">
-              {filtered.slice(0, 80).map((id, i) => (
+              {filtered.slice(0, 80).map((entry, i) => (
                 <button
-                  key={id}
+                  key={entry.id}
                   type="button"
                   class={'model-id-option' + (i === highlight ? ' active' : '')}
                   onMouseDown={(e) => {
                     e.preventDefault();
-                    pickModel(id);
+                    pickModel(entry.id);
                   }}
                   onMouseEnter={() => setHighlight(i)}
                 >
-                  {id}
+                  {entry.id}
                 </button>
               ))}
             </div>
@@ -1453,6 +1572,7 @@ function ProviderFormDialog({
                     { value: 'custom', label: t('settings.customTokens') },
                   ]}
                   onChange={(v) => {
+                    touchedRef.current.contextWindow = true;
                     if (v === 'custom') {
                       if (contextWindow === '' || CONTEXT_WINDOW_PRESETS.includes(Number(contextWindow))) {
                         setContextWindow(262144);
@@ -1467,10 +1587,11 @@ function ProviderFormDialog({
                 type="number"
                 class="menu-input max-tokens-input"
                 min="1"
-                step="1024"
+                step="1"
                 placeholder="Tokens"
                 value={contextWindow}
                 onInput={(e) => {
+                  touchedRef.current.contextWindow = true;
                   const val = parseInt((e.target as HTMLInputElement).value, 10);
                   setContextWindow(isNaN(val) || val <= 0 ? '' : val);
                 }}
@@ -1500,6 +1621,7 @@ function ProviderFormDialog({
                     { value: 'custom', label: t('settings.customTokens') },
                   ]}
                   onChange={(v) => {
+                    touchedRef.current.maxTokens = true;
                     if (v === 'custom') {
                       if (maxTokens === '' || MAX_OUTPUT_PRESETS.includes(Number(maxTokens))) {
                         setMaxTokens(65536);
@@ -1514,10 +1636,11 @@ function ProviderFormDialog({
                 type="number"
                 class="menu-input max-tokens-input"
                 min="1"
-                step="1024"
+                step="1"
                 placeholder="Tokens"
                 value={maxTokens}
                 onInput={(e) => {
+                  touchedRef.current.maxTokens = true;
                   const val = parseInt((e.target as HTMLInputElement).value, 10);
                   setMaxTokens(isNaN(val) || val <= 0 ? '' : val);
                 }}
@@ -1542,7 +1665,10 @@ function ProviderFormDialog({
           <button
             type="button"
             class={'capsule-toggle-pill' + (supportsVision ? ' active' : '')}
-            onClick={() => setSupportsVision((v) => !v)}
+            onClick={() => {
+              touchedRef.current.supportsVision = true;
+              setSupportsVision((v) => !v);
+            }}
           >
             <span class="pill-dot" />
             <span class="pill-text">{t('settings.supportsVision')}</span>
@@ -1552,16 +1678,28 @@ function ProviderFormDialog({
             type="button"
             class={'capsule-toggle-pill' + (reasoningModel ? ' active' : '')}
             onClick={() => {
+              touchedRef.current.reasoningModel = true;
               const next = !reasoningModel;
               setReasoningModel(next);
-              if (next) {
-                setReasoningHistory('include');
+              if (next && !touchedRef.current.reasoningHistory) {
+                setReasoningHistory('exclude');
               }
             }}
           >
             <span class="pill-dot" />
             <span class="pill-text">{t('settings.reasoningModel')}</span>
           </button>
+
+          {capabilities && (
+            capabilities.context_window != null
+            || capabilities.max_output_tokens != null
+            || capabilities.supports_vision != null
+            || capabilities.reasoning_model != null
+          ) && (
+            <button type="button" class="capsule-toggle-pill" onClick={adoptRecommendations}>
+              {t('settings.adoptRecommendations')}
+            </button>
+          )}
         </div>
 
         {/* 思考模型专属胶囊卡片 */}
@@ -1646,14 +1784,20 @@ function ProviderFormDialog({
                   <button
                     type="button"
                     class={'history-pill' + (reasoningHistory === 'include' ? ' active' : '')}
-                    onClick={() => setReasoningHistory('include')}
+                    onClick={() => {
+                      setReasoningHistory('include');
+                      touchedRef.current.reasoningHistory = true;
+                    }}
                   >
                     {t('settings.historyInclude')}
                   </button>
                   <button
                     type="button"
                     class={'history-pill' + (reasoningHistory === 'exclude' ? ' active' : '')}
-                    onClick={() => setReasoningHistory('exclude')}
+                    onClick={() => {
+                      setReasoningHistory('exclude');
+                      touchedRef.current.reasoningHistory = true;
+                    }}
                   >
                     {t('settings.historyExclude')}
                   </button>

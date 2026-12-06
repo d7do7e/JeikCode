@@ -290,6 +290,10 @@ pub struct CodingAgentConfig {
     /// no_fold_tools`). Their results reach the model verbatim regardless of
     /// size, like the intrinsic `never_truncate_result()` contract.
     pub tool_output_no_fold_tools: Vec<String>,
+    /// When `true`, disables automatic HTTP redirects on the provider client.
+    pub disable_redirects: bool,
+    /// Optional validated DNS pin `(host, addrs)` applied to the provider client.
+    pub dns_pin: Option<(String, Vec<std::net::SocketAddr>)>,
 }
 
 /// Host-resolved inputs shared by CLI and daemon runtime construction.
@@ -364,6 +368,10 @@ pub struct CodingRuntimeConfig {
     /// When provided and `mcp == true`, the runtime reuses this pre-connected
     /// registry directly rather than spawning fresh MCP client child processes.
     pub shared_mcp_registry: Option<Arc<jeikcode_capabilities::mcp::McpRegistry>>,
+    /// When `true`, disables automatic HTTP redirects on the provider client.
+    pub disable_redirects: bool,
+    /// Optional validated DNS pin `(host, addrs)` applied to the provider client.
+    pub dns_pin: Option<(String, Vec<std::net::SocketAddr>)>,
 }
 
 impl CodingRuntimeConfig {
@@ -474,6 +482,8 @@ impl CodingRuntimeConfig {
             .or(config.tools.tool_output.terminal_max_bytes),
             tool_output_no_fold_tools: config.tools.tool_output.no_fold_tools.clone(),
             shared_mcp_registry: None,
+            disable_redirects: false,
+            dns_pin: None,
         }
     }
 
@@ -529,6 +539,8 @@ impl CodingRuntimeConfig {
         config.tool_output_max_bytes = self.tool_output_max_bytes;
         config.tool_output_terminal_max_bytes = self.tool_output_terminal_max_bytes;
         config.tool_output_no_fold_tools = self.tool_output_no_fold_tools.clone();
+        config.disable_redirects = self.disable_redirects;
+        config.dns_pin = self.dns_pin.clone();
         config
     }
 }
@@ -891,6 +903,8 @@ impl CodingAgentConfig {
             tool_output_max_bytes: None,
             tool_output_terminal_max_bytes: None,
             tool_output_no_fold_tools: Vec::new(),
+            disable_redirects: false,
+            dns_pin: None,
         }
     }
 }

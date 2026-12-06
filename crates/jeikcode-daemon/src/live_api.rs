@@ -1023,6 +1023,8 @@ pub(crate) fn chat_runtime_config(
         .or(config.tools.tool_output.terminal_max_bytes),
         tool_output_no_fold_tools: config.tools.tool_output.no_fold_tools.clone(),
         shared_mcp_registry: None,
+        disable_redirects: false,
+        dns_pin: None,
     }
 }
 

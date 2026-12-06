@@ -29,8 +29,9 @@ mod api_config;
 mod api_git;
 pub mod api_git_webhook;
 mod api_provider;
-pub use api_provider::fetch_upstream_model_ids;
+pub use api_provider::{fetch_upstream_model_ids, fetch_upstream_models};
 pub mod api_schedule;
+mod api_security;
 mod api_settings;
 mod api_update;
 pub mod approval_mode;
@@ -2267,6 +2268,7 @@ mod global_events_tests {
             message: None,
             message_id: None,
             explained_by_event_id: None,
+            elapsed_ms: Some(1_234),
         })
         .expect("send Done");
         tx.send(ChatEvent::Stopped).expect("send Stopped");
@@ -3466,6 +3468,10 @@ pub struct SessionTokenUsage {
     pub cached_estimated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ctx_window: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tps: Option<f32>,
 }
 
 fn estimate_prefix_cached_tokens(current_prompt: usize, previous_prompt: usize) -> usize {
@@ -3550,6 +3556,8 @@ fn footer_from_last_request(
     cached: usize,
     ctx_window: Option<usize>,
     cached_estimated: bool,
+    ttft_ms: Option<u64>,
+    output_tps: Option<f32>,
 ) -> SessionTokenUsage {
     let cached = if prompt == 0 { 0 } else { cached.min(prompt) };
     SessionTokenUsage {
@@ -3559,12 +3567,23 @@ fn footer_from_last_request(
         cached,
         cached_estimated,
         ctx_window,
+        ttft_ms,
+        output_tps,
     }
+}
+
+struct LastAssistantRequestUsage {
+    prompt: usize,
+    completion: usize,
+    cached: usize,
+    ctx_window: usize,
+    ttft_ms: Option<u64>,
+    output_tps: Option<f32>,
 }
 
 fn last_assistant_request_usage(
     messages: &[jeikcode_kernel::message::Message],
-) -> Option<(usize, usize, usize, usize)> {
+) -> Option<LastAssistantRequestUsage> {
     use jeikcode_kernel::message::Role;
     let meta = messages
         .iter()
@@ -3583,7 +3602,14 @@ fn last_assistant_request_usage(
     if prompt == 0 && completion == 0 {
         return None;
     }
-    Some((prompt, completion, cached, ctx_window))
+    Some(LastAssistantRequestUsage {
+        prompt,
+        completion,
+        cached,
+        ctx_window,
+        ttft_ms: meta.ttft_ms,
+        output_tps: meta.output_tps,
+    })
 }
 
 fn estimate_cache_from_previous_turn(
@@ -3620,26 +3646,28 @@ pub(crate) fn session_token_usage_from_session(
             0,
             None,
             false,
+            None,
+            None,
         ));
     }
-    if let Some((prompt, completion, cached, ctx_window)) =
-        last_assistant_request_usage(&snapshot.messages)
-    {
+    if let Some(usage) = last_assistant_request_usage(&snapshot.messages) {
         let mut cached_estimated = false;
-        let cached = if cached > 0 && cached <= prompt {
-            cached
-        } else if let Some(estimated) = estimate_cache_from_previous_turn(meta, prompt) {
+        let cached = if usage.cached > 0 && usage.cached <= usage.prompt {
+            usage.cached
+        } else if let Some(estimated) = estimate_cache_from_previous_turn(meta, usage.prompt) {
             cached_estimated = true;
             estimated
         } else {
             0
         };
         return Some(footer_from_last_request(
-            prompt,
-            completion,
+            usage.prompt,
+            usage.completion,
             cached,
-            (ctx_window > 0).then_some(ctx_window),
+            (usage.ctx_window > 0).then_some(usage.ctx_window),
             cached_estimated,
+            usage.ttft_ms,
+            usage.output_tps,
         ));
     }
     session_token_usage_from_meta(meta)
@@ -3678,6 +3706,8 @@ pub(crate) fn session_token_usage_from_meta(
         cached,
         ctx_window,
         cached_estimated,
+        None,
+        None,
     ))
 }
 
@@ -11285,7 +11315,10 @@ fn display_turn_elapsed_overrides(
         .collect();
     let mut last_assistant: HashMap<u64, usize> = HashMap::new();
     for (index, record) in records.iter().enumerate() {
-        if record.role.eq_ignore_ascii_case("assistant") && record.turn_id != 0 {
+        if record.role.eq_ignore_ascii_case("assistant")
+            && record.turn_id != 0
+            && record.internal_origin.as_deref() != Some("turn_diagnostic")
+        {
             last_assistant.insert(record.turn_id, index);
         }
     }
@@ -14689,6 +14722,24 @@ pub enum ChatEvent {
     /// on the later `tool_result` frame. Purely observational.
     #[serde(rename = "tool_finished")]
     ToolFinished { id: String, success: bool },
+    /// Provider 请求已打开。仅用于驱动 TTFT 等待计时，不落盘。
+    #[serde(rename = "model_request_started")]
+    ModelRequestStarted { request_id: u64 },
+    /// 本轮首个有效内容 Token 已到达，携带权威 TTFT。
+    #[serde(rename = "model_first_token")]
+    ModelFirstToken {
+        request_id: u64,
+        message_id: String,
+        ttft_ms: u64,
+    },
+    /// 后端统一计算的实时 TPS，广播给所有实例。
+    #[serde(rename = "model_perf_update")]
+    ModelPerfUpdate {
+        request_id: u64,
+        message_id: String,
+        ttft_ms: u64,
+        tps: f32,
+    },
     /// Token usage update
     #[serde(rename = "tokens")]
     TokenUsage {
@@ -14699,6 +14750,14 @@ pub enum ChatEvent {
         /// so clients can tell an explicit miss apart from absent telemetry.
         #[serde(default)]
         cached: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttft_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tps: Option<f32>,
     },
     /// Artifact started - detected code block or HTML
     #[serde(rename = "artifact_start")]
@@ -14743,6 +14802,11 @@ pub enum ChatEvent {
         /// 替代文案包含与 `eventId` 前缀猜测）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         explained_by_event_id: Option<String>,
+        /// Full agent-loop wall-clock duration. Kept on the terminal frame so
+        /// background/protocol clients can render the same duration that a
+        /// foreground local stopwatch or a later disk reload would show.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
     },
     /// A tool requires user approval. The browser must POST the decision back
     /// to `/chat/permission`, correlated by `session_id` and `approval_id`.
@@ -15013,6 +15077,8 @@ mod session_token_usage_tests {
                 cached: 32_540,
                 cached_estimated: false,
                 ctx_window: Some(1_000_000),
+                ttft_ms: None,
+                output_tps: None,
             }
         );
     }
@@ -15098,6 +15164,8 @@ mod session_token_usage_tests {
                 cached: 48_000,
                 cached_estimated: true,
                 ctx_window: Some(1_000_000),
+                ttft_ms: None,
+                output_tps: None,
             }
         );
         assert!(
@@ -15151,6 +15219,9 @@ mod session_token_usage_tests {
             },
             used_tokens: 200_000,
             ctx_window: 1_000_000,
+            ttft_ms: Some(800),
+            output_tps: Some(42.5),
+            elapsed_ms: 5_000,
             ..MessageMeta::default()
         });
         let snapshot = SessionSnapshot::new(vec![Message::user("go"), assistant]);
@@ -15190,6 +15261,8 @@ mod session_token_usage_tests {
                 cached: 180_000,
                 cached_estimated: false,
                 ctx_window: Some(1_000_000),
+                ttft_ms: Some(800),
+                output_tps: Some(42.5),
             }
         );
         assert_eq!(
@@ -15669,6 +15742,9 @@ mod chat_event_type_tests {
                 completion: 5,
                 cached: 2,
             },
+            request_id: 42,
+            ttft_ms: Some(120),
+            elapsed_ms: 1_000,
             ..Default::default()
         };
         let events = projector.project_agent(
@@ -15683,9 +15759,62 @@ mod chat_event_type_tests {
                 completion: 5,
                 total: 12,
                 cached: 2,
+                request_id: Some(42),
+                message_id: None,
+                ttft_ms: Some(120),
+                output_tps: None,
             }]
         ));
         assert_eq!(projector.total_tokens, 12);
+    }
+
+    #[test]
+    fn model_perf_events_reach_chat_projection() {
+        let mut projector = ChatRuntimeProjector::default();
+        let started = projector.project_agent(
+            jeikcode_kernel::event::AgentEvent::ModelRequestStarted { request_id: 7 },
+            "test-session",
+        );
+        assert!(matches!(
+            started.as_slice(),
+            [ChatEvent::ModelRequestStarted { request_id: 7 }]
+        ));
+
+        let first = projector.project_agent(
+            jeikcode_kernel::event::AgentEvent::ModelFirstToken {
+                request_id: 7,
+                message_id: "m-1".into(),
+                ttft_ms: 120,
+            },
+            "test-session",
+        );
+        assert!(matches!(
+            first.as_slice(),
+            [ChatEvent::ModelFirstToken {
+                request_id: 7,
+                message_id,
+                ttft_ms: 120,
+            }] if message_id == "m-1"
+        ));
+
+        let update = projector.project_agent(
+            jeikcode_kernel::event::AgentEvent::ModelPerfUpdate {
+                request_id: 7,
+                message_id: "m-1".into(),
+                ttft_ms: 120,
+                tps: 96.5,
+            },
+            "test-session",
+        );
+        assert!(matches!(
+            update.as_slice(),
+            [ChatEvent::ModelPerfUpdate {
+                request_id: 7,
+                message_id,
+                ttft_ms: 120,
+                tps,
+            }] if message_id == "m-1" && (*tps - 96.5).abs() < 0.01
+        ));
     }
 
     #[test]
@@ -15776,7 +15905,10 @@ mod chat_event_type_tests {
                         snapshot: std::sync::Arc::new(
                             jeikcode_kernel::message::SessionSnapshot::new(Vec::new()),
                         ),
-                        stats: jeikcode_coding::RuntimeTurnStats::default(),
+                        stats: jeikcode_coding::RuntimeTurnStats {
+                            duration: std::time::Duration::from_millis(12_345),
+                            ..Default::default()
+                        },
                     },
                 ),
                 "session-1",
@@ -15788,6 +15920,7 @@ mod chat_event_type_tests {
                 .expect("TurnFinished must reach the HTTP terminal event");
             let json = serde_json::to_value(done).unwrap();
             assert_eq!(json["stop_reason"], expected);
+            assert_eq!(json["elapsed_ms"], 12_345);
         }
     }
 
@@ -17263,6 +17396,7 @@ impl ChatRuntimeProjector {
                     message: self.last_error.clone(),
                     message_id: self.notice_anchor(),
                     explained_by_event_id,
+                    elapsed_ms: Some(stats.duration.as_millis() as u64),
                 });
                 if reason == jeikcode_kernel::event::StopReason::Cancelled {
                     // Legacy clients still understand `stopped`; typed clients latch
@@ -17760,6 +17894,29 @@ impl ChatRuntimeProjector {
                 }
                 events
             }
+            Agent::ModelRequestStarted { request_id } => {
+                vec![ChatEvent::ModelRequestStarted { request_id }]
+            }
+            Agent::ModelFirstToken {
+                request_id,
+                message_id,
+                ttft_ms,
+            } => vec![ChatEvent::ModelFirstToken {
+                request_id,
+                message_id,
+                ttft_ms,
+            }],
+            Agent::ModelPerfUpdate {
+                request_id,
+                message_id,
+                ttft_ms,
+                tps,
+            } => vec![ChatEvent::ModelPerfUpdate {
+                request_id,
+                message_id,
+                ttft_ms,
+                tps,
+            }],
             Agent::Usage(meta) => {
                 let prompt = meta.tokens.prompt as usize;
                 let completion = meta.tokens.completion as usize;
@@ -17771,6 +17928,10 @@ impl ChatRuntimeProjector {
                     completion,
                     total,
                     cached,
+                    request_id: Some(meta.request_id),
+                    message_id: self.current_message_id.clone(),
+                    ttft_ms: meta.ttft_ms,
+                    output_tps: meta.output_tps,
                 }]
             }
             Agent::SystemNotice(notice) => {
@@ -18587,6 +18748,7 @@ pub(crate) async fn finalize_chat_task(
                     stop_reason: Some("internal_error".into()),
                     message: Some("chat task failed".into()),
                     explained_by_event_id: None,
+                    elapsed_ms: None,
                 });
             }
         }
@@ -19574,6 +19736,7 @@ mod chat_watch_frame_tests {
                 message: None,
                 message_id: None,
                 explained_by_event_id: None,
+                elapsed_ms: Some(1_234),
             },
             "s-1",
             None,
@@ -24935,6 +25098,7 @@ async fn try_terminate_stale_daemon_on_port(port: u16) -> bool {
         skip_tls_verify: false,
         force_tls12: false,
         user_agent: None,
+        ..Default::default()
     };
     let Ok(client) = jeikcode_capabilities::http_pool::shared_http_client(&spec) else {
         return false;
@@ -27048,6 +27212,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/api/system/desktop-settings",
             get(api_config::get_desktop_settings).post(api_config::post_desktop_settings),
         )
+        .route(
+            "/api/config/security/network",
+            get(api_security::get_network_security).post(api_security::post_network_security),
+        )
         // Provider API (P0)
         .route(
             "/providers",
@@ -27056,6 +27224,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route(
             "/providers/upstream-models",
             post(api_provider::list_upstream_models),
+        )
+        .route(
+            "/providers/model-capabilities",
+            post(api_provider::model_capabilities),
         )
         .route(
             "/providers/:name",
@@ -27230,6 +27402,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         println!("  GET    /providers                      - List providers");
         println!("  POST   /providers                      - Create/replace provider");
         println!("  POST   /providers/upstream-models      - List upstream model ids");
+        println!("  POST   /providers/model-capabilities   - Recommend capabilities for one model");
         println!("  PATCH  /providers/:name                - Partially update provider");
         println!("  DELETE /providers/:name                - Delete provider");
         println!("  POST   /providers/:name/default        - Set default provider");
@@ -29210,6 +29383,7 @@ mod tests {
             message: None,
             message_id: None,
             explained_by_event_id: None,
+            elapsed_ms: None,
         }
     }
 
@@ -29778,6 +29952,7 @@ mod tests {
                     message: None,
                     message_id: None,
                     explained_by_event_id: None,
+                    elapsed_ms: None,
                 },
             )
             .await;
@@ -30987,6 +31162,45 @@ mod tests {
             elapsed_ms,
             id: None,
         }
+    }
+
+    #[test]
+    fn display_turn_elapsed_skips_trailing_diagnostic_notice() {
+        use jeikcode_capabilities::session::{DisplayRecord, TurnStat};
+
+        let records = vec![
+            DisplayRecord {
+                role: "assistant".into(),
+                turn_id: 7,
+                content: "final review".into(),
+                ..Default::default()
+            },
+            DisplayRecord {
+                role: "assistant".into(),
+                turn_id: 7,
+                internal_origin: Some("turn_diagnostic".into()),
+                content: "Connection recovered".into(),
+                ..Default::default()
+            },
+        ];
+        let stats = vec![TurnStat {
+            after_message: 2,
+            position_valid: true,
+            turn_id: 7,
+            round_count: 1,
+            tool_call_count: 0,
+            duration_ms: 2_485_638,
+            total_tokens: 1,
+            errored: false,
+            used_tokens: 1,
+            ctx_window: 1,
+            model_usage: vec![],
+            stop_reason: None,
+        }];
+
+        let overrides = display_turn_elapsed_overrides(&records, &stats);
+        assert_eq!(overrides.get(&0), Some(&2_485_638));
+        assert!(!overrides.contains_key(&1));
     }
 
     #[test]
@@ -33163,6 +33377,7 @@ mod channel_mode_tests {
                 message: None,
                 message_id: None,
                 explained_by_event_id: None,
+                elapsed_ms: None,
             },
         ];
         let (perm, user) = pending_interactive_from_replay(&sequenced(&events));
