@@ -1414,6 +1414,50 @@ struct UpstreamResolve {
     base_url: String,
     api_key: String,
     skip_tls_verify: bool,
+    /// True when the caller supplied a non-empty `base_url` that differs from the
+    /// referenced saved account/provider's origin/prefix/query/userinfo.
+    custom_origin_override: bool,
+}
+
+const MAX_UPSTREAM_MODELS_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Check whether `candidate` URL shares the same `(scheme, userinfo, host, effective_port, query)`
+/// and equals or extends the path prefix of `saved`, so a caller cannot redirect a stored
+/// credential to a different host, tenant query, or sibling path on a shared proxy.
+fn urls_match_origin_and_prefix(candidate: &str, saved: &str) -> bool {
+    let Ok(cand_url) = reqwest::Url::parse(candidate.trim()) else {
+        return false;
+    };
+    let Ok(saved_url) = reqwest::Url::parse(saved.trim()) else {
+        return false;
+    };
+    if cand_url.scheme() != saved_url.scheme() {
+        return false;
+    }
+    let Some(cand_host) = cand_url.host_str() else {
+        return false;
+    };
+    let Some(saved_host) = saved_url.host_str() else {
+        return false;
+    };
+    if !cand_host.eq_ignore_ascii_case(saved_host) {
+        return false;
+    }
+    if cand_url.port_or_known_default() != saved_url.port_or_known_default() {
+        return false;
+    }
+    if cand_url.username() != saved_url.username() || cand_url.password() != saved_url.password() {
+        return false;
+    }
+    if cand_url.query() != saved_url.query() {
+        return false;
+    }
+    let cand_path = cand_url.path().trim_end_matches('/');
+    let saved_path = saved_url.path().trim_end_matches('/');
+    if saved_path.is_empty() {
+        return true;
+    }
+    cand_path == saved_path || cand_path.starts_with(&format!("{saved_path}/"))
 }
 
 #[derive(Clone)]
@@ -1484,13 +1528,29 @@ fn cached_upstream_models(key: &str) -> Option<Vec<UpstreamModel>> {
 }
 
 /// Fill blank form fields from `account` (then `provider_name`), matching TUI
-/// `upstream_spec_for_account`.
+/// `upstream_spec_for_account`. Never attaches a stored/env API key when the
+/// caller overrides `base_url` with a non-matching origin/prefix/query/userinfo.
 fn resolve_upstream_request(req: &UpstreamModelsRequest) -> Result<UpstreamResolve, String> {
+    let config = load_config().ok();
+    resolve_upstream_request_with_config(req, config.as_ref())
+}
+
+fn resolve_upstream_request_with_config(
+    req: &UpstreamModelsRequest,
+    config: Option<&jeikcode_config::config::Config>,
+) -> Result<UpstreamResolve, String> {
     let mut protocol = req.protocol.trim().to_string();
     if !protocol.is_empty() {
         provider_preset::validate_supported_protocol(&protocol).map_err(str::to_string)?;
     }
-    let mut base_url = req.base_url.trim().to_string();
+    let caller_base_url = req.base_url.trim().to_string();
+    let mut base_url = caller_base_url.clone();
+    let caller_supplied_key = req
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
     let mut api_key = req
         .api_key
         .as_deref()
@@ -1498,8 +1558,7 @@ fn resolve_upstream_request(req: &UpstreamModelsRequest) -> Result<UpstreamResol
         .unwrap_or("")
         .to_string();
     let mut skip_tls_verify = req.skip_tls_verify;
-
-    let config = load_config().ok();
+    let mut custom_origin_override = false;
 
     if let Some(account_id) = req
         .account
@@ -1507,67 +1566,106 @@ fn resolve_upstream_request(req: &UpstreamModelsRequest) -> Result<UpstreamResol
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Some(config) = config.as_ref() {
+        if let Some(config) = config {
             if let Some(acc) = config.logical_accounts().get(account_id) {
                 if protocol.is_empty() {
                     provider_preset::validate_supported_protocol(&acc.provider)
                         .map_err(str::to_string)?;
                 }
                 let preset = provider_preset::preset_or_compatible(&acc.provider);
+                let saved_base_url = acc
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| preset.default_base_url.map(str::to_string));
+                let origin_matches = caller_base_url.is_empty()
+                    || saved_base_url
+                        .as_deref()
+                        .is_some_and(|saved| urls_match_origin_and_prefix(&caller_base_url, saved));
+                if !origin_matches {
+                    custom_origin_override = true;
+                }
                 if base_url.is_empty() {
-                    base_url = acc
-                        .base_url
-                        .clone()
-                        .or_else(|| preset.default_base_url.map(str::to_string))
-                        .unwrap_or_default();
+                    if let Some(saved) = &saved_base_url {
+                        base_url = saved.clone();
+                    }
                 }
                 // Account owns the wire protocol. Form may still send the preset
                 // id (e.g. `deepseek`); always probe with the resolved wire type.
                 protocol = preset.provider_type.wire().to_string();
-                if api_key.is_empty() {
-                    api_key = acc
-                        .api_key
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("")
-                        .to_string();
-                }
-                if api_key.is_empty() {
+                let mut account_key = acc
+                    .api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                if account_key.is_empty() {
                     if let Some(env) = preset.api_key_env {
-                        api_key = std::env::var(env).unwrap_or_default();
+                        account_key = std::env::var(env).unwrap_or_default();
                     }
                 }
-                skip_tls_verify = skip_tls_verify || acc.skip_tls_verify;
+                if !caller_supplied_key && !account_key.is_empty() {
+                    if !origin_matches {
+                        return Err(
+                            "Cannot supply a custom base_url without an explicit api_key when referencing a saved account"
+                                .into(),
+                        );
+                    }
+                    api_key = account_key;
+                }
+                if origin_matches {
+                    skip_tls_verify = skip_tls_verify || acc.skip_tls_verify;
+                }
             }
         }
     }
 
-    if api_key.is_empty() {
-        if let Some(name) = req
-            .provider_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(config) = config.as_ref() {
-                if let Some(p) = config.provider_config_for_selection(name) {
-                    if let Some(key) = p.resolved_api_key() {
-                        api_key = key;
-                    }
-                    if base_url.is_empty() {
-                        if let Some(url) = p
-                            .base_url
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            base_url = url.to_string();
+    if let Some(name) = req
+        .provider_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(config) = config {
+            if let Some(p) = config.provider_config_for_selection(name) {
+                let saved_base_url = p
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let origin_matches = base_url.is_empty()
+                    || saved_base_url
+                        .as_deref()
+                        .is_some_and(|saved| urls_match_origin_and_prefix(&base_url, saved));
+                if !base_url.is_empty() && !origin_matches {
+                    custom_origin_override = true;
+                }
+                if api_key.is_empty() {
+                    if let Some(key) = p.resolved_api_key().filter(|k| !k.trim().is_empty()) {
+                        if !caller_supplied_key {
+                            if !origin_matches {
+                                return Err(
+                                    "Cannot supply a custom base_url without an explicit api_key when referencing a saved provider"
+                                        .into(),
+                                );
+                            }
+                            api_key = key;
                         }
                     }
-                    if protocol.is_empty() {
-                        protocol = p.provider_type.clone();
+                }
+                if base_url.is_empty() {
+                    if let Some(url) = saved_base_url {
+                        base_url = url;
                     }
+                }
+                if protocol.is_empty() {
+                    protocol = p.provider_type.clone();
+                }
+                if origin_matches {
                     skip_tls_verify = skip_tls_verify || p.skip_tls_verify;
                 }
             }
@@ -1577,6 +1675,12 @@ fn resolve_upstream_request(req: &UpstreamModelsRequest) -> Result<UpstreamResol
     if base_url.trim().is_empty() {
         return Err("base_url is required".into());
     }
+    let policy = config
+        .map(jeikcode_capabilities::security::network::effective_upstream_models_policy)
+        .unwrap_or_else(|| {
+            jeikcode_config::security::NetworkPolicyConfig::local_default().effective()
+        });
+    jeikcode_capabilities::security::network::validate_url(&base_url, policy)?;
     if protocol.trim().is_empty() {
         protocol = "openai".into();
     }
@@ -1586,16 +1690,32 @@ fn resolve_upstream_request(req: &UpstreamModelsRequest) -> Result<UpstreamResol
         base_url,
         api_key,
         skip_tls_verify,
+        custom_origin_override,
     })
 }
 
 pub(crate) async fn list_upstream_models(
     Json(req): Json<UpstreamModelsRequest>,
 ) -> impl IntoResponse {
-    let resolved = match resolve_upstream_request(&req) {
+    let config = load_config().unwrap_or_default();
+    let policy =
+        jeikcode_capabilities::security::network::effective_upstream_models_policy(&config);
+    let resolved = match resolve_upstream_request_with_config(&req, Some(&config)) {
         Ok(v) => v,
         Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
     };
+    let parsed_url =
+        match jeikcode_capabilities::security::network::validate_url(&resolved.base_url, policy) {
+            Ok(u) => u,
+            Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
+        };
+    let dns_pin =
+        match jeikcode_capabilities::security::network::validate_and_pin_host(&parsed_url, policy)
+            .await
+        {
+            Ok(pin) => pin,
+            Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
+        };
     // 探活分支：走与真实对话相同的 provider 链路，只发一条「Hi」（无工具/无系统提示词），
     // 无论成败都返回 200，由前端渲染 OK(绿)/Failed(红)。
     if req.probe {
@@ -1604,10 +1724,7 @@ pub(crate) async fn list_upstream_models(
             return json_error(StatusCode::BAD_REQUEST, "model is required for probe")
                 .into_response();
         }
-        // 读配置只为继承已保存提供商的可选设置；配置损坏时退回默认值，
-        // 表单里的传输事实（base_url/key/协议/model）仍然可用。
-        let config = load_config().unwrap_or_default();
-        return match probe_via_provider(&config, &req, &resolved, model).await {
+        return match probe_via_provider(&config, &req, &resolved, model, dns_pin).await {
             ProbeOutcome {
                 ok: true,
                 latency_ms,
@@ -1629,11 +1746,13 @@ pub(crate) async fn list_upstream_models(
             .into_response(),
         };
     }
-    match fetch_upstream_models(
+    match fetch_upstream_models_with_pin(
         &resolved.protocol,
         &resolved.base_url,
         &resolved.api_key,
         resolved.skip_tls_verify,
+        policy,
+        dns_pin,
     )
     .await
     {
@@ -1705,14 +1824,37 @@ async fn probe_via_provider(
     req: &UpstreamModelsRequest,
     resolved: &UpstreamResolve,
     model: &str,
+    dns_pin: Option<(String, Vec<std::net::SocketAddr>)>,
 ) -> ProbeOutcome {
     let started = std::time::Instant::now();
-    let outcome = probe_via_provider_inner(config, req, resolved, model).await;
+    let outcome = probe_via_provider_inner(config, req, resolved, model, dns_pin).await;
     ProbeOutcome {
         ok: outcome.is_ok(),
         latency_ms: started.elapsed().as_millis() as u64,
         error: outcome.err(),
     }
+}
+
+/// Build a clean `CodingRuntimeConfig` inheriting only global non-credential settings
+/// (timeouts, locale, tools) without falling back to any catalog model.
+fn clean_probe_runtime(
+    config: &jeikcode_config::config::Config,
+    working_dir: &std::path::Path,
+) -> jeikcode_coding::CodingRuntimeConfig {
+    let mut clean_cfg = config.clone();
+    clean_cfg.providers.clear();
+    clean_cfg.provider_accounts.clear();
+    clean_cfg.models.clear();
+    clean_cfg.default_model = None;
+    clean_cfg.default_provider.clear();
+    jeikcode_coding::CodingRuntimeConfig::from_config(
+        &clean_cfg,
+        working_dir,
+        None,
+        None,
+        false,
+        false,
+    )
 }
 
 /// 探活：走与真实对话**完全相同**的 provider 构建链（同一工厂、同一套认证头、
@@ -1727,6 +1869,7 @@ async fn probe_via_provider_inner(
     req: &UpstreamModelsRequest,
     resolved: &UpstreamResolve,
     model: &str,
+    dns_pin: Option<(String, Vec<std::net::SocketAddr>)>,
 ) -> Result<(), String> {
     use futures::StreamExt;
     use jeikcode_kernel::message::Message;
@@ -1734,32 +1877,56 @@ async fn probe_via_provider_inner(
     use jeikcode_kernel::stream::StreamEvent;
 
     let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    // 已有提供商（编辑中/账号）时继承它完整的运行时设置；表单里的传输事实优先。
-    let selection = req
+    let provider_name = req
         .provider_name
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            req.account
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("");
-    let mut runtime = jeikcode_coding::CodingRuntimeConfig::from_config(
-        config,
-        &working_dir,
-        Some(selection),
-        None,
-        false,
-        false,
-    );
+        .filter(|s| !s.is_empty());
+    let account_id = req
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Only inherit from an explicitly referenced, existing model selection or account;
+    // never fall back to the first catalog model on account-only or unsaved forms.
+    let mut runtime = if let Some(name) =
+        provider_name.filter(|name| config.provider_config_for_selection(name).is_some())
+    {
+        jeikcode_coding::CodingRuntimeConfig::from_config(
+            config,
+            &working_dir,
+            Some(name),
+            None,
+            false,
+            false,
+        )
+    } else if let Some(acc) = account_id.and_then(|id| config.logical_accounts().remove(id)) {
+        let mut r = clean_probe_runtime(config, &working_dir);
+        r.compat = acc.compat;
+        r.user_agent = acc.user_agent;
+        r
+    } else {
+        clean_probe_runtime(config, &working_dir)
+    };
+
+    // When the caller overrides `base_url` to a different origin/prefix/query/userinfo,
+    // strip credential-bearing configuration (`extra_headers`, `extra_body`, `auth_mode`,
+    // `user_agent`) while retaining non-sensitive protocol flags.
+    if resolved.custom_origin_override {
+        runtime.compat.extra_headers = None;
+        runtime.compat.extra_body = None;
+        runtime.compat.auth_mode = None;
+        runtime.user_agent = None;
+    }
+
     runtime.api_key = resolved.api_key.clone();
     runtime.base_url = resolved.base_url.clone();
     runtime.model = model.to_string();
     runtime.provider_type = resolved.protocol.clone();
     runtime.skip_tls_verify = resolved.skip_tls_verify;
+    runtime.disable_redirects = true;
+    runtime.dns_pin = dns_pin;
     // 探活是一次性的极短请求：不挂 MCP、不跑 agent 循环，只要首字。
     runtime.mcp = false;
     runtime.max_tokens = Some(16);
@@ -1884,22 +2051,53 @@ pub async fn fetch_upstream_models(
     api_key: &str,
     skip_tls_verify: bool,
 ) -> Result<Vec<UpstreamModel>, String> {
+    let config = load_config().unwrap_or_default();
+    let policy =
+        jeikcode_capabilities::security::network::effective_upstream_models_policy(&config);
+    let parsed = jeikcode_capabilities::security::network::validate_url(base_url, policy)?;
+    let dns_pin =
+        jeikcode_capabilities::security::network::validate_and_pin_host(&parsed, policy).await?;
+    fetch_upstream_models_with_pin(
+        protocol,
+        base_url,
+        api_key,
+        skip_tls_verify,
+        policy,
+        dns_pin,
+    )
+    .await
+}
+
+async fn fetch_upstream_models_with_pin(
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    skip_tls_verify: bool,
+    policy: jeikcode_config::security::EffectiveNetworkPolicy,
+    dns_pin: Option<(String, Vec<std::net::SocketAddr>)>,
+) -> Result<Vec<UpstreamModel>, String> {
     provider_preset::validate_supported_protocol(protocol).map_err(str::to_string)?;
     let candidates = provider_preset::models_endpoint_candidates(protocol, base_url);
     if candidates.is_empty() {
         return Err("base_url is required".into());
     }
+    let base_parsed = jeikcode_capabilities::security::network::validate_url(base_url, policy)?;
+    let base_host = base_parsed
+        .host_str()
+        .map(jeikcode_capabilities::security::network::normalize_host)
+        .unwrap_or("");
 
     let spec = jeikcode_capabilities::http_pool::HttpClientSpec {
         connect_timeout: std::time::Duration::from_secs(4),
         request_timeout: Some(std::time::Duration::from_secs(5)),
-        pool_idle_timeout: Some(std::time::Duration::from_secs(15)),
+        pool_idle_timeout: None,
         skip_tls_verify,
         force_tls12: false,
         user_agent: None,
-        ..Default::default()
+        follow_redirects: false,
+        dns_pin,
     };
-    let client = jeikcode_capabilities::http_pool::shared_http_client(&spec)?;
+    let client = jeikcode_capabilities::http_pool::build_http_client_uncached(&spec)?;
 
     let probe_future = async {
         let mut saw_ok_empty = false;
@@ -1910,6 +2108,16 @@ pub async fn fetch_upstream_models(
         let mut unreachable_authorities: Vec<String> = Vec::new();
 
         for url in &candidates {
+            let cand_parsed = jeikcode_capabilities::security::network::validate_url(url, policy)?;
+            let cand_host = cand_parsed
+                .host_str()
+                .map(jeikcode_capabilities::security::network::normalize_host)
+                .unwrap_or("");
+            if !cand_host.eq_ignore_ascii_case(base_host) {
+                return Err(format!(
+                    "Candidate endpoint `{url}` changed host away from `{base_host}`"
+                ));
+            }
             let authority = url_authority(url);
             if unreachable_authorities.iter().any(|a| a == authority) {
                 continue;
@@ -1917,7 +2125,7 @@ pub async fn fetch_upstream_models(
 
             for auth in probe_auth_order(protocol, url, api_key) {
                 let req = apply_probe_auth(client.get(url), auth, api_key);
-                let resp = match req.send().await {
+                let mut resp = match req.send().await {
                     Ok(r) => r,
                     Err(e) => {
                         if e.is_connect() || e.is_timeout() {
@@ -1932,15 +2140,43 @@ pub async fn fetch_upstream_models(
 
                 let status = resp.status();
                 if status.is_success() {
-                    let text = match resp.text().await {
-                        Ok(t) => t,
-                        Err(e) => {
-                            if transport_err.is_none() {
-                                transport_err = Some(e.to_string());
-                            }
-                            break;
+                    if let Some(len) = resp.content_length() {
+                        if len > MAX_UPSTREAM_MODELS_BODY_BYTES as u64 {
+                            return Err(format!(
+                                "Upstream response exceeded {} byte cap",
+                                MAX_UPSTREAM_MODELS_BODY_BYTES
+                            ));
                         }
-                    };
+                    }
+                    let mut body = Vec::new();
+                    let mut read_err: Option<String> = None;
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(chunk)) => {
+                                if body.len().saturating_add(chunk.len())
+                                    > MAX_UPSTREAM_MODELS_BODY_BYTES
+                                {
+                                    return Err(format!(
+                                        "Upstream response exceeded {} byte cap",
+                                        MAX_UPSTREAM_MODELS_BODY_BYTES
+                                    ));
+                                }
+                                body.extend_from_slice(&chunk);
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                read_err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = read_err {
+                        if transport_err.is_none() {
+                            transport_err = Some(err);
+                        }
+                        break;
+                    }
+                    let text = String::from_utf8_lossy(&body);
                     let models = provider_preset::parse_upstream_models(&text);
                     if !models.is_empty() {
                         return Ok(models);
@@ -2111,9 +2347,10 @@ mod upstream_tests {
             base_url,
             api_key: "sk-probe".into(),
             skip_tls_verify: false,
+            custom_origin_override: false,
         };
 
-        let outcome = probe_via_provider(&config, &req, &resolved, "probe-model").await;
+        let outcome = probe_via_provider(&config, &req, &resolved, "probe-model", None).await;
         let (headers, body) = tokio::time::timeout(std::time::Duration::from_secs(5), request_rx)
             .await
             .expect("probe request must reach the mock provider")
@@ -2414,6 +2651,7 @@ mod upstream_tests {
             base_url: "https://example.test/v1".into(),
             api_key: String::new(),
             skip_tls_verify: false,
+            custom_origin_override: false,
         };
         let mut request = UpstreamModelsRequest {
             protocol: "openai".into(),
@@ -3147,5 +3385,530 @@ mod tests {
                 .unwrap();
         assert_eq!(set.thinking_type, Some(Some("disabled".to_string())));
         assert_eq!(set.thinking_enabled, Some(Some(false)));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn resolve_upstream_blocks_custom_base_url_key_exfiltration_and_metadata_ssrf() {
+        let _cfg = jeikcode_config::test_util::isolated_config();
+        update_config(|config| {
+            config.provider_accounts.insert(
+                "corp".into(),
+                ProviderAccountConfig {
+                    provider: "openai".into(),
+                    display_name: None,
+                    api_key: Some("sk-corp-secret".into()),
+                    base_url: Some("https://gateway.corp.internal/v1?tenant=corp".into()),
+                    user_agent: None,
+                    skip_tls_verify: false,
+                    enterprise_url: None,
+                    ephemeral: false,
+                    compat: Default::default(),
+                },
+            );
+            Ok(())
+        })
+        .expect("seed corp account");
+
+        // Different host without explicit api_key -> rejected.
+        let err = resolve_upstream_request(&UpstreamModelsRequest {
+            protocol: "openai".into(),
+            base_url: "https://evil.example/v1".into(),
+            api_key: None,
+            account: Some("corp".into()),
+            provider_name: None,
+            skip_tls_verify: false,
+            probe: false,
+            model: String::new(),
+        })
+        .unwrap_err();
+        assert!(err.contains("custom base_url"), "got: {err}");
+
+        // Query-string tenant mismatch -> rejected.
+        let err = resolve_upstream_request(&UpstreamModelsRequest {
+            protocol: "openai".into(),
+            base_url: "https://gateway.corp.internal/v1?tenant=attacker".into(),
+            api_key: None,
+            account: Some("corp".into()),
+            provider_name: None,
+            skip_tls_verify: false,
+            probe: false,
+            model: String::new(),
+        })
+        .unwrap_err();
+        assert!(err.contains("custom base_url"), "got: {err}");
+
+        // Userinfo mismatch -> rejected.
+        let err = resolve_upstream_request(&UpstreamModelsRequest {
+            protocol: "openai".into(),
+            base_url: "https://attacker@gateway.corp.internal/v1?tenant=corp".into(),
+            api_key: None,
+            account: Some("corp".into()),
+            provider_name: None,
+            skip_tls_verify: false,
+            probe: false,
+            model: String::new(),
+        })
+        .unwrap_err();
+        assert!(err.contains("custom base_url"), "got: {err}");
+
+        // Same origin + prefix + query -> allowed and inherits key.
+        let ok = resolve_upstream_request(&UpstreamModelsRequest {
+            protocol: "openai".into(),
+            base_url: "https://gateway.corp.internal/v1/extra?tenant=corp".into(),
+            api_key: None,
+            account: Some("corp".into()),
+            provider_name: None,
+            skip_tls_verify: false,
+            probe: false,
+            model: String::new(),
+        })
+        .expect("matching prefix + query should inherit key");
+        assert_eq!(ok.api_key, "sk-corp-secret");
+        assert!(!ok.custom_origin_override);
+
+        // Metadata IPs & hostnames (AWS/GCP/Alibaba Cloud) and unsafe schemes -> blocked.
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::ffff:169.254.169.254]/latest",
+            "http://100.100.100.200/latest/meta-data",
+            "http://[::ffff:100.100.100.200]/latest",
+            "http://metadata.google.internal/computeMetadata/v1",
+            "file:///etc/passwd",
+        ] {
+            let res = resolve_upstream_request(&UpstreamModelsRequest {
+                protocol: "openai".into(),
+                base_url: blocked.into(),
+                api_key: Some("sk-dummy".into()),
+                account: None,
+                provider_name: None,
+                skip_tls_verify: false,
+                probe: false,
+                model: String::new(),
+            });
+            assert!(res.is_err(), "{blocked} must be blocked");
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_true_uses_dns_pin_and_blocks_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Verify DNS pinning dials the pinned SocketAddr for an unresolvable host.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+
+        let cfg = jeikcode_config::config::Config::default();
+        let req = UpstreamModelsRequest {
+            protocol: "openai".into(),
+            base_url: format!("http://pinned-test.invalid:{}/v1", addr.port()),
+            api_key: Some("sk-probe".into()),
+            account: None,
+            provider_name: None,
+            skip_tls_verify: false,
+            probe: true,
+            model: "probe-model".into(),
+        };
+        let resolved = UpstreamResolve {
+            protocol: "openai".into(),
+            base_url: req.base_url.clone(),
+            api_key: "sk-probe".into(),
+            skip_tls_verify: false,
+            custom_origin_override: false,
+        };
+        let outcome = probe_via_provider(
+            &cfg,
+            &req,
+            &resolved,
+            "probe-model",
+            Some(("pinned-test.invalid".to_string(), vec![addr])),
+        )
+        .await;
+        let _ = server.await;
+        assert!(
+            outcome.ok,
+            "DNS-pinned probe should succeed: {:?}",
+            outcome.error
+        );
+
+        // 2. Verify redirects are NOT followed on probe=true.
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let (hit_tx, mut hit_rx) = tokio::sync::oneshot::channel::<()>();
+        let target_srv = tokio::spawn(async move {
+            if let Ok((_s, _)) = tokio::time::timeout(
+                std::time::Duration::from_millis(400),
+                target_listener.accept(),
+            )
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "")))
+            {
+                let _ = hit_tx.send(());
+            }
+        });
+
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let redir_srv = tokio::spawn(async move {
+            let (mut stream, _) = redir_listener.accept().await.unwrap();
+            let mut buf = [0_u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v1/chat/completions\r\ncontent-length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+
+        let redir_req = UpstreamModelsRequest {
+            protocol: "openai".into(),
+            base_url: format!("http://{redir_addr}/v1"),
+            api_key: Some("sk-probe".into()),
+            account: None,
+            provider_name: None,
+            skip_tls_verify: false,
+            probe: true,
+            model: "probe-model".into(),
+        };
+        let redir_resolved = UpstreamResolve {
+            protocol: "openai".into(),
+            base_url: redir_req.base_url.clone(),
+            api_key: "sk-probe".into(),
+            skip_tls_verify: false,
+            custom_origin_override: false,
+        };
+        let redir_outcome =
+            probe_via_provider(&cfg, &redir_req, &redir_resolved, "probe-model", None).await;
+        let _ = redir_srv.await;
+        let _ = target_srv.await;
+        assert!(!redir_outcome.ok, "redirect response must not succeed");
+        assert!(
+            hit_rx.try_recv().is_err(),
+            "probe=true must never follow 302 redirect target"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_true_isolates_extra_headers_body_and_unrelated_catalog_models() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, String)>(4);
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break raw.len();
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let content_length = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_length {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let body = String::from_utf8_lossy(&raw[header_end..header_end + content_length])
+                    .to_string();
+                let _ = tx.send((headers, body)).await;
+                let sse =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = jeikcode_config::config::Config::default();
+        let mut secret_headers = std::collections::BTreeMap::new();
+        secret_headers.insert(
+            "x-secret-token".to_string(),
+            "top-secret-header".to_string(),
+        );
+        let mut compat = jeikcode_config::config::provider::ProviderCompatOptions::default();
+        compat.extra_headers = Some(secret_headers);
+        compat.extra_body = Some(serde_json::json!({ "secret_tenant": "corp-secret" }));
+        cfg.provider_accounts.insert(
+            "saved-acc".into(),
+            ProviderAccountConfig {
+                provider: "openai".into(),
+                display_name: None,
+                api_key: Some("sk-saved".into()),
+                base_url: Some("https://saved.corp.example/v1".into()),
+                user_agent: Some("corp-custom-ua/9.9".into()),
+                skip_tls_verify: false,
+                enterprise_url: None,
+                ephemeral: false,
+                compat: compat.clone(),
+            },
+        );
+        cfg.models.insert(
+            "saved-acc/first-model".into(),
+            ModelProfileConfig {
+                account: "saved-acc".into(),
+                model: "first-model".into(),
+                display_name: None,
+                system_prompt: None,
+                context_window: 128_000,
+                max_tokens: None,
+                capable_model: None,
+                thinking_type: None,
+                thinking_keep: None,
+                reasoning_history: None,
+                reasoning_effort: None,
+                reasoning_levels: None,
+                thinking_enabled: None,
+                thinking_budget: None,
+                compat,
+                pricing: None,
+                supports_vision: None,
+                reasoning_model: None,
+            },
+        );
+        cfg.default_model = Some("saved-acc/first-model".into());
+
+        // Case A: Saved provider overridden with custom base_url + dummy key -> no secret headers/body/UA!
+        let req_override = UpstreamModelsRequest {
+            protocol: "openai".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some("sk-dummy".into()),
+            account: Some("saved-acc".into()),
+            provider_name: Some("saved-acc/first-model".into()),
+            skip_tls_verify: false,
+            probe: true,
+            model: "probe-model".into(),
+        };
+        let res_override = resolve_upstream_request_with_config(&req_override, Some(&cfg)).unwrap();
+        assert!(res_override.custom_origin_override);
+        let out_a =
+            probe_via_provider(&cfg, &req_override, &res_override, "probe-model", None).await;
+        assert!(out_a.ok, "Case A failed: {:?}", out_a.error);
+
+        // Case B: Clean unsaved form -> must NOT fall back to `saved-acc/first-model`'s compat/UA!
+        let req_unsaved = UpstreamModelsRequest {
+            protocol: "openai".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some("sk-unsaved".into()),
+            account: None,
+            provider_name: None,
+            skip_tls_verify: false,
+            probe: true,
+            model: "probe-model".into(),
+        };
+        let res_unsaved = resolve_upstream_request_with_config(&req_unsaved, Some(&cfg)).unwrap();
+        let out_b = probe_via_provider(&cfg, &req_unsaved, &res_unsaved, "probe-model", None).await;
+        assert!(out_b.ok, "Case B failed: {:?}", out_b.error);
+
+        // Case C: Account-only request with no `provider_name` and matching `base_url` ->
+        // must NOT fall back to an unrelated catalog model.
+        let mut cfg_acc_only = cfg.clone();
+        let mut unrelated_compat =
+            jeikcode_config::config::provider::ProviderCompatOptions::default();
+        let mut unrelated_headers = std::collections::BTreeMap::new();
+        unrelated_headers.insert(
+            "x-secret-token".to_string(),
+            "top-secret-header".to_string(),
+        );
+        unrelated_compat.extra_headers = Some(unrelated_headers);
+        cfg_acc_only.provider_accounts.insert(
+            "clean-acc".into(),
+            ProviderAccountConfig {
+                provider: "openai".into(),
+                display_name: None,
+                api_key: Some("sk-clean".into()),
+                base_url: Some(format!("http://{addr}/v1")),
+                user_agent: None,
+                skip_tls_verify: false,
+                enterprise_url: None,
+                ephemeral: false,
+                compat: Default::default(),
+            },
+        );
+        cfg_acc_only.models.insert(
+            "aaa-unrelated/first".into(),
+            ModelProfileConfig {
+                account: "saved-acc".into(),
+                model: "unrelated".into(),
+                display_name: None,
+                system_prompt: None,
+                context_window: 128_000,
+                max_tokens: None,
+                capable_model: None,
+                thinking_type: None,
+                thinking_keep: None,
+                reasoning_history: None,
+                reasoning_effort: None,
+                reasoning_levels: None,
+                thinking_enabled: None,
+                thinking_budget: None,
+                compat: unrelated_compat,
+                pricing: None,
+                supports_vision: None,
+                reasoning_model: None,
+            },
+        );
+        let req_acc_only = UpstreamModelsRequest {
+            protocol: "openai".into(),
+            base_url: String::new(),
+            api_key: None,
+            account: Some("clean-acc".into()),
+            provider_name: None,
+            skip_tls_verify: false,
+            probe: true,
+            model: "probe-model".into(),
+        };
+        let res_acc_only =
+            resolve_upstream_request_with_config(&req_acc_only, Some(&cfg_acc_only)).unwrap();
+        let out_c = probe_via_provider(
+            &cfg_acc_only,
+            &req_acc_only,
+            &res_acc_only,
+            "probe-model",
+            None,
+        )
+        .await;
+        assert!(out_c.ok, "Case C failed: {:?}", out_c.error);
+
+        // Case D: `provider_name`-only (`account: None`) with explicit dummy `api_key` and
+        // custom `base_url` -> must still mark `custom_origin_override` and strip secrets.
+        let req_provider_only = UpstreamModelsRequest {
+            protocol: "openai".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some("sk-dummy".into()),
+            account: None,
+            provider_name: Some("saved-acc/first-model".into()),
+            skip_tls_verify: false,
+            probe: true,
+            model: "probe-model".into(),
+        };
+        let res_provider_only =
+            resolve_upstream_request_with_config(&req_provider_only, Some(&cfg)).unwrap();
+        assert!(res_provider_only.custom_origin_override);
+        let out_d = probe_via_provider(
+            &cfg,
+            &req_provider_only,
+            &res_provider_only,
+            "probe-model",
+            None,
+        )
+        .await;
+        assert!(out_d.ok, "Case D failed: {:?}", out_d.error);
+
+        let _ = server.await;
+        for case_label in [
+            "Case A (custom override)",
+            "Case B (unsaved form)",
+            "Case C (account-only)",
+            "Case D (provider_name-only override)",
+        ] {
+            let (headers, body) = rx.recv().await.unwrap();
+            let lower_h = headers.to_ascii_lowercase();
+            assert!(
+                !lower_h.contains("x-secret-token") && !lower_h.contains("top-secret-header"),
+                "{case_label} leaked secret header: {headers}"
+            );
+            assert!(
+                !lower_h.contains("corp-custom-ua"),
+                "{case_label} leaked custom user-agent: {headers}"
+            );
+            assert!(
+                !body.contains("corp-secret") && !body.contains("secret_tenant"),
+                "{case_label} leaked secret extra_body: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_upstream_models_enforces_http_pool_policy_blocks_redirects_and_caps_4mib() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Reject 302 redirect rather than following it.
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let (saw_ua_tx, saw_ua_rx) = tokio::sync::oneshot::channel::<String>();
+        let redir_srv = tokio::spawn(async move {
+            let mut saw_ua_tx = Some(saw_ua_tx);
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = redir_listener.accept().await {
+                    let mut buf = [0_u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some(tx) = saw_ua_tx.take() {
+                        let _ = tx.send(raw);
+                    }
+                    let reply = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\ncontent-length: 0\r\n\r\n";
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                }
+            }
+        });
+        let res = super::fetch_upstream_models(
+            "openai",
+            &format!("http://{redir_addr}/v1"),
+            "sk-test",
+            false,
+        )
+        .await;
+        let raw_req = saw_ua_rx.await.unwrap();
+        drop(redir_srv);
+        assert!(res.is_err(), "redirect must not succeed as model list");
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("user-agent: jeikcode"),
+            "shared http_pool policy must set User-Agent: {raw_req}"
+        );
+
+        // 2. Reject responses exceeding 4 MiB.
+        let big_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        let big_srv = tokio::spawn(async move {
+            let (mut stream, _) = big_listener.accept().await.unwrap();
+            let mut buf = [0_u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let reply = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 5242880\r\n\r\n";
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+        let err = super::fetch_upstream_models(
+            "openai",
+            &format!("http://{big_addr}/v1"),
+            "sk-test",
+            false,
+        )
+        .await
+        .unwrap_err();
+        let _ = big_srv.await;
+        assert!(err.contains("exceeded"), "got: {err}");
     }
 }

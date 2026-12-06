@@ -67,6 +67,10 @@ pub struct GeminiConfig {
     pub extra_headers: Option<BTreeMap<String, String>>,
     /// 通用自定义请求体顶层合并字段。
     pub extra_body: Option<Value>,
+    /// When `true`, disables automatic HTTP redirects (`Policy::none()`).
+    pub disable_redirects: bool,
+    /// Optional validated DNS pin `(host, addrs)` applied to outbound HTTP clients.
+    pub dns_pin: Option<(String, Vec<std::net::SocketAddr>)>,
 }
 
 impl GeminiConfig {
@@ -98,6 +102,8 @@ impl GeminiConfig {
             tool_schema_sanitizer: None,
             extra_headers: None,
             extra_body: None,
+            disable_redirects: false,
+            dns_pin: None,
         }
     }
 }
@@ -127,13 +133,17 @@ impl GeminiProvider {
         let connect_timeout = cfg.connect_timeout;
         let skip_tls_verify = cfg.skip_tls_verify;
         let user_agent = cfg.user_agent.clone();
+        let disable_redirects = cfg.disable_redirects;
+        let dns_pin = cfg.dns_pin.clone();
         let url = stream_endpoint_url(&cfg.base_url, &cfg.model);
         let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
-        let client = std::sync::Arc::new(SwappableClient::new_shared(
+        let client = std::sync::Arc::new(SwappableClient::new_with_network(
             connect_timeout,
             skip_tls_verify,
             user_agent,
             initial_tls12,
+            disable_redirects,
+            dns_pin,
         )?);
         let initial_bypass = default_tool_signature_bypass_mode(&cfg.model);
         Ok(Self {

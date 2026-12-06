@@ -110,6 +110,10 @@ pub struct AnthropicConfig {
     pub extra_headers: Option<BTreeMap<String, String>>,
     /// 通用自定义请求体顶层合并字段。
     pub extra_body: Option<Value>,
+    /// When `true`, disables automatic HTTP redirects (`Policy::none()`).
+    pub disable_redirects: bool,
+    /// Optional validated DNS pin `(host, addrs)` applied to outbound HTTP clients.
+    pub dns_pin: Option<(String, Vec<std::net::SocketAddr>)>,
 }
 
 impl AnthropicConfig {
@@ -143,6 +147,8 @@ impl AnthropicConfig {
             tool_schema_sanitizer: None,
             extra_headers: None,
             extra_body: None,
+            disable_redirects: false,
+            dns_pin: None,
         }
     }
 }
@@ -189,11 +195,13 @@ impl AnthropicProvider {
         let policy = Self::resolve_policy(&cfg);
         let url = messages_endpoint_url(&cfg.base_url);
         let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
-        let client = std::sync::Arc::new(SwappableClient::new_shared(
+        let client = std::sync::Arc::new(SwappableClient::new_with_network(
             cfg.connect_timeout,
             cfg.skip_tls_verify,
             cfg.user_agent.clone(),
             initial_tls12,
+            cfg.disable_redirects,
+            cfg.dns_pin.clone(),
         )?);
         Ok(Self {
             cfg,

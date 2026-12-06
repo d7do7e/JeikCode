@@ -122,6 +122,8 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 rc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
                 rc.extra_headers = cfg.compat.extra_headers.clone();
                 rc.extra_body = cfg.compat.extra_body.clone();
+                rc.disable_redirects = cfg.disable_redirects;
+                rc.dns_pin = cfg.dns_pin.clone();
                 if let Some(authenticator) = &self.authenticator {
                     rc.request_signer = authenticator.request_signer(&cfg.base_url)?;
                 }
@@ -164,6 +166,8 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 ac.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
                 ac.extra_headers = cfg.compat.extra_headers.clone();
                 ac.extra_body = cfg.compat.extra_body.clone();
+                ac.disable_redirects = cfg.disable_redirects;
+                ac.dns_pin = cfg.dns_pin.clone();
                 Arc::new(
                     AnthropicProvider::new(ac)
                         .map_err(|e| ProviderBuildError::Adapter(e.message))?,
@@ -195,6 +199,8 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 gc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
                 gc.extra_headers = cfg.compat.extra_headers.clone();
                 gc.extra_body = cfg.compat.extra_body.clone();
+                gc.disable_redirects = cfg.disable_redirects;
+                gc.dns_pin = cfg.dns_pin.clone();
                 Arc::new(
                     GeminiProvider::new(gc).map_err(|e| ProviderBuildError::Adapter(e.message))?,
                 )
@@ -230,6 +236,8 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 pc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
                 pc.extra_headers = cfg.compat.extra_headers.clone();
                 pc.extra_body = cfg.compat.extra_body.clone();
+                pc.disable_redirects = cfg.disable_redirects;
+                pc.dns_pin = cfg.dns_pin.clone();
                 if let Some(authenticator) = &self.authenticator {
                     pc.request_signer = authenticator.request_signer(&cfg.base_url)?;
                 }
@@ -285,6 +293,8 @@ pub fn derive_tier_config(
     tier.subagent_fast_provider = None;
     tier.subagent_capable_provider = None;
     tier.subagent_config = None;
+    tier.disable_redirects = false;
+    tier.dns_pin = None;
     tier
 }
 
@@ -335,6 +345,8 @@ pub fn derive_tier_config_from_resolved(
     tier.subagent_fast_provider = None;
     tier.subagent_capable_provider = None;
     tier.subagent_config = None;
+    tier.disable_redirects = false;
+    tier.dns_pin = None;
     tier
 }
 
